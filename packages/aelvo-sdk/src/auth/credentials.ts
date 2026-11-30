@@ -25,6 +25,12 @@ export function extractCredentialSecrets(cred: ResolvedCredential | undefined): 
     case "signed_request":
     case "none":
       return [];
+    case "aws_sigv4":
+      return [
+        cred.accessKeyId,
+        cred.secretAccessKey,
+        ...(cred.sessionToken === undefined ? [] : [cred.sessionToken]),
+      ];
   }
 }
 
@@ -68,6 +74,15 @@ export function assertValidCredential(
   }
   if (cred.kind === "oauth_token" && cred.accessToken.trim().length === 0) {
     throw new AuthenticationError(`Empty OAuth token for "${providerId}"`, { providerId, stage: "auth" });
+  }
+  if (
+    cred.kind === "aws_sigv4" &&
+    (cred.accessKeyId.trim().length === 0 || cred.secretAccessKey.trim().length === 0)
+  ) {
+    throw new AuthenticationError(`Empty AWS SigV4 credentials for "${providerId}"`, {
+      providerId,
+      stage: "auth",
+    });
   }
   return cred;
 }

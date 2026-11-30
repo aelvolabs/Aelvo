@@ -6,6 +6,8 @@ import type {
   InferenceRequest,
   InferenceResponse,
   InferenceStream,
+  RerankRequest,
+  RerankResponse,
 } from "../contracts/inference.js";
 import type { RealtimeSessionBoundary, RealtimeSessionConfig } from "../contracts/realtime.js";
 import type { TelemetrySink } from "../contracts/telemetry.js";
@@ -27,6 +29,7 @@ export interface ProviderAdapterInstance {
   generate(request: InferenceRequest): Promise<InferenceResponse>;
   stream(request: InferenceRequest): InferenceStream;
   embed?(request: EmbeddingRequest): Promise<EmbeddingResponse>;
+  rerank?(request: RerankRequest): Promise<RerankResponse>;
   discoverModels?(): Promise<readonly ModelMetadata[]>;
   connectRealtime?(config: RealtimeSessionConfig): Promise<RealtimeSessionBoundary>;
   close?(): Promise<void> | void;

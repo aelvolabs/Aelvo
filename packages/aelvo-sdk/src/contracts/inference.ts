@@ -120,3 +120,27 @@ export interface EmbeddingResponse {
   readonly embeddings: readonly EmbeddingVector[];
   readonly usage?: UsageMetadata;
 }
+
+export interface RerankRequest {
+  readonly provider?: string;
+  readonly model: ModelIdentifier;
+  readonly query: string;
+  readonly documents: readonly string[];
+  readonly topN?: number;
+  readonly returnDocuments?: boolean;
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
+}
+
+export interface RerankResult {
+  readonly index: number;
+  readonly relevanceScore: number;
+  readonly document?: string;
+}
+
+export interface RerankResponse {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly results: readonly RerankResult[];
+  readonly usage?: UsageMetadata;
+}

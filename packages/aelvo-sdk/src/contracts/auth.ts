@@ -4,12 +4,13 @@ export type CredentialKind =
   | "oauth_token"
   | "custom_headers"
   | "signed_request"
+  | "aws_sigv4"
   | "none";
 
 export interface CredentialContext {
   readonly providerId: string;
   readonly endpointOrigin?: string;
-  readonly operation: "generate" | "stream" | "embed" | "discover_models" | "health" | "realtime";
+  readonly operation: "generate" | "stream" | "embed" | "rerank" | "discover_models" | "health" | "realtime";
   readonly forceRefresh?: boolean;
 }
 
@@ -30,6 +31,13 @@ export type ResolvedCredential =
   | { readonly kind: "oauth_token"; readonly accessToken: string; readonly tokenType?: string; readonly expiresAtMs?: number }
   | { readonly kind: "custom_headers"; readonly headers: Readonly<Record<string, string>>; readonly expiresAtMs?: number }
   | { readonly kind: "signed_request"; readonly sign: RequestSigner; readonly expiresAtMs?: number }
+  | {
+      readonly kind: "aws_sigv4";
+      readonly accessKeyId: string;
+      readonly secretAccessKey: string;
+      readonly sessionToken?: string;
+      readonly expiresAtMs?: number;
+    }
   | { readonly kind: "none" };
 
 export type CredentialRotationListener = (providerId: string) => void | Promise<void>;

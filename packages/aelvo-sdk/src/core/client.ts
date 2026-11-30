@@ -8,6 +8,8 @@ import type {
   InferenceResponse,
   InferenceStream,
   ModelIdentifier,
+  RerankRequest,
+  RerankResponse,
   StreamEvent,
 } from "../contracts/inference.js";
 import type { RealtimeSessionBoundary, RealtimeSessionConfig } from "../contracts/realtime.js";
@@ -58,6 +60,7 @@ export interface AIClient {
   generate(request: InferenceRequest): Promise<InferenceResponse>;
   stream(request: InferenceRequest): InferenceStream;
   embed(request: EmbeddingRequest): Promise<EmbeddingResponse>;
+  rerank(request: RerankRequest): Promise<RerankResponse>;
   capabilities(providerId?: string, modelId?: string): Promise<ProviderCapabilities>;
   discoverModels(providerId?: string): Promise<readonly ModelMetadata[]>;
   connectRealtime(config: RealtimeSessionConfig): Promise<RealtimeSessionBoundary>;
@@ -331,6 +334,23 @@ class ClientImpl implements AIClient {
       );
     }
     return await adapter.embed({ ...request, provider: providerId, model: { providerId, modelId } });
+  }
+
+  async rerank(request: RerankRequest): Promise<RerankResponse> {
+    this.assertOpen();
+    const { providerId, modelId } = resolveModelAndProvider(
+      request.provider,
+      request.model,
+      this.defaultProvider,
+    );
+    const adapter = await this.registry.getInstance(providerId);
+    if (adapter.rerank === undefined) {
+      throw new UnsupportedOperationError(
+        `Provider "${providerId}" does not implement reranking`,
+        { providerId, details: { operation: "rerank", modelId } },
+      );
+    }
+    return await adapter.rerank({ ...request, provider: providerId, model: { providerId, modelId } });
   }
 
   async capabilities(providerId?: string, modelId?: string): Promise<ProviderCapabilities> {
