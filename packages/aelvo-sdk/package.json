@@ -48,6 +48,26 @@
       "types": "./dist/providers/compatible/index.d.ts",
       "default": "./dist/providers/compatible/index.js"
     },
+    "./providers/anthropic": {
+      "types": "./dist/providers/anthropic/index.d.ts",
+      "default": "./dist/providers/anthropic/index.js"
+    },
+    "./providers/cohere": {
+      "types": "./dist/providers/cohere/index.d.ts",
+      "default": "./dist/providers/cohere/index.js"
+    },
+    "./providers/bedrock": {
+      "types": "./dist/providers/bedrock/index.d.ts",
+      "default": "./dist/providers/bedrock/index.js"
+    },
+    "./providers/ollama": {
+      "types": "./dist/providers/ollama/index.d.ts",
+      "default": "./dist/providers/ollama/index.js"
+    },
+    "./providers/local": {
+      "types": "./dist/providers/local/index.d.ts",
+      "default": "./dist/providers/local/index.js"
+    },
     "./transport": {
       "types": "./dist/transport/index.d.ts",
       "default": "./dist/transport/index.js"
