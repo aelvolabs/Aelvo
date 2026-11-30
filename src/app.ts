@@ -20,6 +20,17 @@ import {
 import { SandboxBridge } from "./security/sandbox/index.js";
 import { ToolRegistry } from "./tools/registry/registry.js";
 import { createFilesystemTools } from "./tools/filesystem/tools.js";
+import { createProcessTools } from "./tools/process/tool.js";
+import {
+  createNetworkTools,
+  detectConfiguredProxyEnv,
+  GeminiSearchGroundingProvider,
+  GovernedHttpClient,
+  type DnsResolver,
+  type NetworkPolicyRules,
+  type NetworkTransport,
+  type SearchProvider,
+} from "./tools/network/index.js";
 import { ToolExecutor } from "./tools/executor/executor.js";
 import { MemoryService } from "./memory/service.js";
 import { TaskService } from "./tasks/service.js";
@@ -53,6 +64,11 @@ export interface CreateApplicationOptions {
   credentialBackend?: CredentialBackend;
   /** Injected by deterministic tests; production uses the official Google SDK. */
   liveTransport?: LiveTransport;
+  /** Optional network policy restrictions or test transport/DNS doubles. */
+  networkRules?: NetworkPolicyRules;
+  networkTransport?: NetworkTransport;
+  networkResolver?: DnsResolver;
+  searchProvider?: SearchProvider;
   packageRoot?: string;
 }
 
@@ -73,6 +89,8 @@ export class AelvoApplication {
   readonly credentials: CredentialService;
   private _providerCredentialSource: ProviderCredentialSource;
   readonly sandbox: SandboxBridge;
+  readonly networkClient: GovernedHttpClient;
+  readonly searchProvider: SearchProvider;
   readonly registry: ToolRegistry;
   readonly executor: ToolExecutor;
   readonly memory: MemoryService;
@@ -134,16 +152,64 @@ export class AelvoApplication {
       autonomy: this.config.security?.autonomy ?? "balanced",
       allowProcessExec: this.config.tools.allowProcessExec,
       allowNetwork: this.config.tools.allowNetwork,
+      ...(options.networkRules === undefined ? {} : { networkRules: options.networkRules }),
     });
     this.credentials = parts.credentials;
     this._providerCredentialSource = parts.providerCredentialSource;
     this.hasInjectedGateway = parts.hasInjectedGateway;
     this.sandbox = new SandboxBridge(options.packageRoot ?? process.cwd());
+    this.networkClient = new GovernedHttpClient({
+      ...(options.networkResolver === undefined ? {} : { resolver: options.networkResolver }),
+      ...(options.networkTransport === undefined ? {} : { transport: options.networkTransport }),
+      defaultRules: this.policy.getNetworkRules(),
+    });
+    this.policy.onChange(() => {
+      this.networkClient.invalidateCache();
+    });
+    this._gateway = parts.gateway;
+    this.searchProvider =
+      options.searchProvider ??
+      new GeminiSearchGroundingProvider({
+        isNetworkEnabled: () => this.policy.isNetworkEnabled(),
+        getGateway: () => (this._gateway.name === "unconfigured" ? undefined : this._gateway),
+      });
 
     this.registry = new ToolRegistry();
+    const sandboxStateDir = join(this.config.dataDir, "sandbox-state");
     for (const tool of createFilesystemTools({
       paths: this.paths,
       maxOutputBytes: this.config.tools.maxOutputBytes,
+      sandbox: this.sandbox,
+      stateDir: sandboxStateDir,
+    })) {
+      this.registry.register(tool);
+    }
+    for (const tool of createProcessTools({
+      paths: this.paths,
+      sandbox: this.sandbox,
+      stateDir: sandboxStateDir,
+      maxOutputBytes: this.config.tools.maxOutputBytes,
+      defaultTimeoutMs: this.config.tools.timeoutMs,
+      isPolicyEnabled: () => this.policy.isProcessExecEnabled(),
+    })) {
+      this.registry.register(tool);
+    }
+    for (const tool of createNetworkTools({
+      client: this.networkClient,
+      searchProvider: this.searchProvider,
+      isNetworkEnabled: () => this.policy.isNetworkEnabled(),
+      getNetworkRules: () => this.policy.getNetworkRules(),
+      getPolicyEpoch: () => this.policy.policyEpoch,
+      authorizeDestination: (url, hopIndex, ctx) =>
+        this.policy.evaluateNetworkDestination(url, {
+          runId: ctx.runId,
+          sessionId: ctx.sessionId,
+          ...(ctx.taskId === undefined ? {} : { taskId: ctx.taskId }),
+          userInitiated: ctx.userInitiated,
+          actor: "system",
+          ...(ctx.origin === undefined ? {} : { origin: ctx.origin }),
+          hopIndex,
+        }),
     })) {
       this.registry.register(tool);
     }
@@ -169,7 +235,6 @@ export class AelvoApplication {
       memory: this.memory,
       workspaceRoot: this.config.workspaceRoot,
     });
-    this._gateway = parts.gateway;
     this.coordinator = new RunCoordinator({
       gateway: this._gateway,
       registry: this.registry,
@@ -207,7 +272,9 @@ export class AelvoApplication {
       audit: this.audit,
       cancelAllRuns: () => this.coordinator.cancelAll("Emergency stop activated"),
       invalidateLiveSessions: (reason) => this.live.invalidateAll(reason),
-      invalidateToolCache: () => this.executor.invalidateCache(),
+      invalidateToolCache: () => this.executor.invalidateCache() + this.networkClient.invalidateCache(),
+      abortNativeProcesses: () => this.sandbox.abortAll(),
+      abortNetworkRequests: () => this.networkClient.abortAll("Emergency stop activated"),
       publishEvent: (event) => this.events.publish(event),
     });
     this.mcp = new McpManager({ registry: this.registry, logger: this.logger });
@@ -396,10 +463,18 @@ export class AelvoApplication {
       approvals: this.approvals.list(),
       mcp: this.mcp.status(),
       sandbox: this.sandbox.status(),
+      network: {
+        allowNetwork: this.policy.isNetworkEnabled(),
+        allowPlainHttp: this.policy.getNetworkRules().allowPlainHttp === true,
+        cacheEntries: this.networkClient.cacheSize(),
+        searchAvailable: this.searchProvider.isAvailable().available,
+        configuredProxies: detectConfiguredProxyEnv(),
+      },
       autonomy: this.policy.autonomy,
       emergencyStop: this.policy.isEmergencyStopActive(),
       activeRuns: this.coordinator.activeRuns(),
       liveSessions: this.live.activeSessions(),
+      toolExecution: this.executor.stats(),
       recovery: this.recovery.stats(),
       metrics: this.metrics.summary(),
       health: { status: this.health.status(), checks: this.health.run() },

@@ -2,6 +2,7 @@ import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AelvoApplication } from "../app.js";
 import { GoogleGateway } from "../intelligence/providers/google/gateway.js";
+import { detectConfiguredProxyEnv } from "../tools/network/transport.js";
 
 export type DiagnosticStatus = "ok" | "warn" | "fail" | "unverified";
 
@@ -146,18 +147,23 @@ export async function runDiagnostics(
   }
 
   const sandbox = app.sandbox.status();
-  if (app.config.tools.allowProcessExec && !sandbox.available) {
+  if (!sandbox.available) {
     checks.push({
       name: "sandbox",
-      status: "fail",
-      detail: "Process execution is enabled but the Rust sandbox binary is unavailable; execution will fail closed",
+      status: app.config.tools.allowProcessExec ? "fail" : "warn",
+      detail: app.config.tools.allowProcessExec
+        ? "UNAVAILABLE: Process execution is enabled but the Rust sandbox binary is unavailable; execution will fail closed"
+        : `UNAVAILABLE / DISABLED_BY_POLICY: ${sandbox.reason}; process execution disabled`,
       remediation: "cargo build --release --manifest-path sandbox_core/Cargo.toml",
     });
   } else {
+    const probed = await app.sandbox.probe(app.config.workspaceRoot);
+    const execMode = app.config.tools.allowProcessExec ? "supervised (allowProcessExec=1)" : "DISABLED_BY_POLICY (allowProcessExec=0)";
+    const isolationNote = "FS mediation + process supervision active; arbitrary subprocess FS/network isolation=false";
     checks.push({
       name: "sandbox",
-      status: sandbox.available ? "ok" : "warn",
-      detail: sandbox.available ? sandbox.binaryPath : `${sandbox.reason}; process execution disabled`,
+      status: probed.verified ? "ok" : app.config.tools.allowProcessExec ? "fail" : "warn",
+      detail: `${probed.readiness} | protocol v${probed.protocolVersion ?? "?"} (${probed.platform ?? process.platform}/${probed.arch ?? process.arch}) | process_exec=${execMode} | ${isolationNote} | binary=${probed.binaryPath}`,
     });
   }
 
@@ -191,6 +197,18 @@ export async function runDiagnostics(
     name: "approvals",
     status: "ok",
     detail: "In-memory, single-use, digest-bound approvals; all are invalidated on restart",
+  });
+
+  const networkEnabled = app.policy.isNetworkEnabled();
+  const networkRules = app.policy.getNetworkRules();
+  const proxyEnv = detectConfiguredProxyEnv();
+  const searchStatus = app.searchProvider.isAvailable();
+  checks.push({
+    name: "network_security",
+    status: "ok",
+    detail: networkEnabled
+      ? `ENABLED (allowNetwork=1, allowPlainHttp=${String(networkRules.allowPlainHttp ?? false)}, cacheEntries=${app.networkClient.cacheSize()}, search=${searchStatus.available ? "ready" : "unavailable"}) | pinned DNS SSRF transport active; proxy env bypass disabled (envProxyVars=${proxyEnv.length === 0 ? "none" : proxyEnv.join(",")}); OS egress firewall=false`
+      : `DISABLED_BY_POLICY (allowNetwork=0, proxyEnvVars=${proxyEnv.length === 0 ? "none" : proxyEnv.join(",")}); pinned DNS SSRF transport inactive`,
   });
 
   return checks;

@@ -1,0 +1,178 @@
+import { capability, createCapabilities, createUnknownCapabilities } from "../../capabilities/matrix.js";
+import type { ModelMetadata, ProviderCapabilities, VerificationEvidence } from "../../contracts/capabilities.js";
+import { normalizeGeminiModelId, type GeminiApiModel } from "./protocol.js";
+
+export interface GeminiCatalogBaseline {
+  readonly modelId: string;
+  readonly thinking: "supported" | "unsupported";
+  readonly functionCalling: "supported" | "unsupported";
+  readonly structuredOutputs: "supported" | "unsupported";
+  readonly searchGrounding: "supported" | "unsupported";
+  readonly imageInput: "supported" | "unsupported";
+  readonly audioInput: "supported" | "unsupported";
+  readonly maxInputTokens?: number;
+  readonly maxOutputTokens?: number;
+}
+
+const KNOWN_BASELINES: ReadonlyMap<string, GeminiCatalogBaseline> = new Map([
+  [
+    "gemini-2.5-flash",
+    {
+      modelId: "gemini-2.5-flash",
+      thinking: "supported",
+      functionCalling: "supported",
+      structuredOutputs: "supported",
+      searchGrounding: "supported",
+      imageInput: "supported",
+      audioInput: "supported",
+      maxInputTokens: 1_048_576,
+      maxOutputTokens: 65_536,
+    },
+  ],
+  [
+    "gemini-2.5-pro",
+    {
+      modelId: "gemini-2.5-pro",
+      thinking: "supported",
+      functionCalling: "supported",
+      structuredOutputs: "supported",
+      searchGrounding: "supported",
+      imageInput: "supported",
+      audioInput: "supported",
+      maxInputTokens: 1_048_576,
+      maxOutputTokens: 65_536,
+    },
+  ],
+  [
+    "gemini-2.0-flash",
+    {
+      modelId: "gemini-2.0-flash",
+      thinking: "unsupported",
+      functionCalling: "supported",
+      structuredOutputs: "supported",
+      searchGrounding: "supported",
+      imageInput: "supported",
+      audioInput: "supported",
+      maxInputTokens: 1_048_576,
+      maxOutputTokens: 8_192,
+    },
+  ],
+  [
+    "gemini-embedding-001",
+    {
+      modelId: "gemini-embedding-001",
+      thinking: "unsupported",
+      functionCalling: "unsupported",
+      structuredOutputs: "unsupported",
+      searchGrounding: "unsupported",
+      imageInput: "unsupported",
+      audioInput: "unsupported",
+      maxInputTokens: 2_048,
+      maxOutputTokens: 0,
+    },
+  ],
+]);
+
+export function getGoogleCapabilities(
+  modelId?: string,
+  discovered?: GeminiApiModel,
+): ProviderCapabilities {
+  if (modelId === undefined && discovered === undefined) {
+    return createCapabilities(
+      {
+        textGeneration: capability("supported", "documented"),
+        streaming: capability("supported", "documented"),
+        functionCalling: capability("supported", "documented"),
+        parallelFunctionCalling: capability("supported", "documented"),
+        structuredOutputs: capability("supported", "documented"),
+        embeddings: capability("unsupported", "declared", "Deferred to embeddings module"),
+        realtimeSessions: capability("unsupported", "declared", "Deferred to realtime module"),
+        localInference: capability("unsupported", "documented"),
+      },
+      "unknown",
+      "documented",
+    );
+  }
+
+  const normalized = normalizeGeminiModelId(discovered?.name ?? modelId ?? "");
+  const baseline = KNOWN_BASELINES.get(normalized);
+
+  const evidence: VerificationEvidence = discovered !== undefined ? "discovered" : baseline !== undefined ? "documented" : "declared";
+  const methods = discovered?.supportedGenerationMethods;
+  const supportsGenerate = methods === undefined ? (baseline?.modelId === "gemini-embedding-001" ? false : undefined) : methods.includes("generateContent");
+  const supportsStream = methods === undefined ? supportsGenerate : methods.includes("streamGenerateContent") || methods.includes("generateContent");
+
+  if (baseline === undefined && discovered === undefined) {
+    // Unknown model IDs keep unknown capabilities rather than deriving from model name strings
+    return createUnknownCapabilities("declared", {});
+  }
+
+  const limits = {
+    ...(discovered?.inputTokenLimit !== undefined
+      ? { maxInputTokens: discovered.inputTokenLimit }
+      : baseline?.maxInputTokens !== undefined
+        ? { maxInputTokens: baseline.maxInputTokens }
+        : {}),
+    ...(discovered?.outputTokenLimit !== undefined
+      ? { maxOutputTokens: discovered.outputTokenLimit }
+      : baseline?.maxOutputTokens !== undefined
+        ? { maxOutputTokens: baseline.maxOutputTokens }
+        : {}),
+  };
+
+  return createCapabilities(
+    {
+      textGeneration:
+        supportsGenerate === false
+          ? capability("unsupported", evidence)
+          : supportsGenerate === true
+            ? capability("supported", evidence)
+            : capability("unknown", evidence),
+      streaming:
+        supportsStream === false
+          ? capability("unsupported", evidence)
+          : supportsStream === true
+            ? capability("supported", evidence)
+            : capability("unknown", evidence),
+      functionCalling: baseline ? capability(baseline.functionCalling, "documented") : capability("unknown", evidence),
+      parallelFunctionCalling: baseline ? capability(baseline.functionCalling, "documented") : capability("unknown", evidence),
+      structuredOutputs: baseline ? capability(baseline.structuredOutputs, "documented") : capability("unknown", evidence),
+      reasoning:
+        discovered?.thinking === true
+          ? capability("supported", "discovered")
+          : baseline
+            ? capability(baseline.thinking, "documented")
+            : capability("unknown", evidence),
+      imageInput: baseline ? capability(baseline.imageInput, "documented") : capability("unknown", evidence),
+      audioInput: baseline ? capability(baseline.audioInput, "documented") : capability("unknown", evidence),
+      embeddings: capability("unsupported", "declared", "Deferred to embeddings module"),
+      realtimeSessions: capability("unsupported", "declared", "Deferred to realtime module"),
+      localInference: capability("unsupported", "documented"),
+      limits,
+    },
+    "unknown",
+    evidence,
+  );
+}
+
+export function toGoogleModelMetadata(apiModel: GeminiApiModel, endpointOrigin: string): ModelMetadata {
+  const modelId = normalizeGeminiModelId(apiModel.name);
+  return {
+    providerId: "google",
+    modelId,
+    ...(apiModel.displayName === undefined ? {} : { displayName: apiModel.displayName }),
+    apiVersion: "v1beta",
+    endpointOrigin,
+    capabilities: getGoogleCapabilities(modelId, apiModel),
+    rawMetadata: apiModel as unknown as Record<string, unknown>,
+  };
+}
+
+export function supportsGoogleSearchGrounding(modelId: string): boolean {
+  const normalized = normalizeGeminiModelId(modelId);
+  const baseline = KNOWN_BASELINES.get(normalized);
+  if (baseline !== undefined) {
+    return baseline.searchGrounding === "supported";
+  }
+  return true; // Unknown models do not hard-block unless explicitly known unsupported
+}

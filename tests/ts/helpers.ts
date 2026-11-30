@@ -20,6 +20,8 @@ export function testConfig(workspace: string, dataDir: string): AelvoConfig {
     dbPath: join(dataDir, "aelvo.db"),
     workspaceRoot: workspace,
     model: "mock-model",
+    liveModel: undefined,
+    liveVoice: undefined,
     apiKey: undefined,
     logLevel: "silent",
     server: { host: "127.0.0.1", port: 0, allowedOrigins: ["http://127.0.0.1:5173"] },

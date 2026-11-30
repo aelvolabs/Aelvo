@@ -1,5 +1,28 @@
 import type { z } from "zod";
-import type { Capability, RequestOrigin, ToolOutcome, VerificationResult } from "../../shared/contracts/index.js";
+import type {
+  Capability,
+  ExecutionStrategy,
+  RequestOrigin,
+  RiskLevel,
+  ToolCategory,
+  ToolOutcome,
+  VerificationResult,
+} from "../../shared/contracts/index.js";
+
+export type ResourceLockMode = "none" | "read" | "write" | "exclusive";
+
+export type VerificationMode = "read_back" | "postcondition" | "evidence_only";
+
+export interface ToolAvailabilityStatus {
+  available: boolean;
+  reason?: string;
+}
+
+export interface ToolRetrySpec {
+  retryable?: boolean;
+  maxRetries?: number;
+  retryOn?: readonly RegExp[];
+}
 
 export interface ToolContext {
   runId: string;
@@ -10,20 +33,33 @@ export interface ToolContext {
   taskId?: string;
 }
 
-export interface ToolDefinition<Input> {
+export interface ToolDefinition<Input, Output = unknown> {
   name: string;
   description: string;
+  category?: ToolCategory;
+  tags?: readonly string[];
   capability: Capability;
   destructive: boolean;
   idempotent: boolean;
   inputSchema: z.ZodType<Input>;
+  outputSchema?: z.ZodType<Output>;
+  supportedStrategies?: readonly ExecutionStrategy[];
+  riskHint?: RiskLevel;
+  resourceLockMode?: ResourceLockMode;
+  maxConcurrent?: number;
+  priority?: number;
+  cancellable?: boolean;
+  verificationMode?: VerificationMode;
+  platforms?: readonly NodeJS.Platform[];
+  retryPolicy?: ToolRetrySpec;
+  isAvailable?: () => ToolAvailabilityStatus;
   /** Human-readable target for audit and approval records. */
   resource(input: Input): string;
-  /** Canonical absolute paths this call may touch; used by policy. */
+  /** Canonical absolute paths this call may touch; used by policy and resource locking. */
   paths(input: Input): string[];
   summary(input: Input): string;
   execute(input: Input, context: ToolContext): Promise<ToolOutcome>;
-  /** Independent read-back check; a tool without it must still return evidence. */
+  /** Independent read-back or postcondition check; a tool without it must still return evidence. */
   verify?(input: Input, outcome: ToolOutcome, context: ToolContext): Promise<VerificationResult>;
   timeoutMs?: number;
   /** TTL for idempotent read-result caching; omitted means no caching. */
@@ -34,10 +70,23 @@ export interface ToolDefinition<Input> {
 export interface AnyTool {
   name: string;
   description: string;
+  category: ToolCategory;
+  tags: readonly string[];
   capability: Capability;
   destructive: boolean;
   idempotent: boolean;
   inputSchema: z.ZodType;
+  outputSchema?: z.ZodType;
+  supportedStrategies: readonly ExecutionStrategy[];
+  riskHint?: RiskLevel;
+  resourceLockMode: ResourceLockMode;
+  maxConcurrent?: number;
+  priority: number;
+  cancellable: boolean;
+  verificationMode: VerificationMode;
+  platforms?: readonly NodeJS.Platform[];
+  retryPolicy?: ToolRetrySpec;
+  isAvailable?: () => ToolAvailabilityStatus;
   resource(input: unknown): string;
   paths(input: unknown): string[];
   summary(input: unknown): string;
@@ -47,18 +96,50 @@ export interface AnyTool {
   cacheTtlMs?: number;
 }
 
-export function defineTool<Input>(definition: ToolDefinition<Input>): AnyTool {
+function inferLockMode(capability: Capability, destructive: boolean, idempotent: boolean): ResourceLockMode {
+  if (capability === "fs.read" && idempotent && !destructive) return "read";
+  if (
+    capability === "fs.write" ||
+    capability === "fs.delete" ||
+    capability === "fs.move" ||
+    destructive
+  ) {
+    return "write";
+  }
+  return "none";
+}
+
+export function defineTool<Input, Output = unknown>(definition: ToolDefinition<Input, Output>): AnyTool {
   const erased: AnyTool = {
     name: definition.name,
     description: definition.description,
+    category: definition.category ?? "utility",
+    tags: [...(definition.tags ?? [])],
     capability: definition.capability,
     destructive: definition.destructive,
     idempotent: definition.idempotent,
     inputSchema: definition.inputSchema,
+    supportedStrategies: definition.supportedStrategies
+      ? [...definition.supportedStrategies]
+      : definition.destructive
+        ? ["direct", "queued", "conditional"]
+        : ["direct", "queued", "parallel", "conditional"],
+    resourceLockMode:
+      definition.resourceLockMode ?? inferLockMode(definition.capability, definition.destructive, definition.idempotent),
+    priority: definition.priority ?? (definition.destructive ? 0 : 1),
+    cancellable: definition.cancellable ?? true,
+    verificationMode:
+      definition.verificationMode ?? (definition.verify !== undefined ? "read_back" : "evidence_only"),
     resource: (input) => definition.resource(input as Input),
     paths: (input) => definition.paths(input as Input),
     summary: (input) => definition.summary(input as Input),
     execute: (input, context) => definition.execute(input as Input, context),
+    ...(definition.outputSchema === undefined ? {} : { outputSchema: definition.outputSchema }),
+    ...(definition.riskHint === undefined ? {} : { riskHint: definition.riskHint }),
+    ...(definition.maxConcurrent === undefined ? {} : { maxConcurrent: definition.maxConcurrent }),
+    ...(definition.platforms === undefined ? {} : { platforms: [...definition.platforms] }),
+    ...(definition.retryPolicy === undefined ? {} : { retryPolicy: definition.retryPolicy }),
+    ...(definition.isAvailable === undefined ? {} : { isAvailable: definition.isAvailable }),
     ...(definition.timeoutMs === undefined ? {} : { timeoutMs: definition.timeoutMs }),
     ...(definition.cacheTtlMs === undefined ? {} : { cacheTtlMs: definition.cacheTtlMs }),
   };

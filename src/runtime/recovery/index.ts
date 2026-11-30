@@ -73,7 +73,7 @@ const TEXT_PATTERNS: TextPattern[] = [
   {
     classification: "environment_failure",
     weight: 0.6,
-    patterns: [/econnrefused|enotfound|network is unreachable|offline|service unavailable|502|503/i],
+    patterns: [/econnrefused|econnreset|enotfound|network is unreachable|offline|service unavailable|service busy|try again|temporarily unavailable|too many requests|rate limit|502|503/i],
   },
   {
     classification: "timeout",

@@ -3,6 +3,8 @@ import { CapabilitySchema } from "../../shared/contracts/index.js";
 import { AelvoError } from "../../shared/errors/index.js";
 import { newId } from "../../shared/ids.js";
 import { isWithin, type PathPolicy } from "../paths.js";
+import type { NetworkPolicyRules, ValidatedUrl } from "../../tools/network/types.js";
+import { findSensitiveOutboundSignal, matchDomainPattern, validateNetworkUrl } from "../../tools/network/url-policy.js";
 
 export interface PolicyRequest {
   capability: Capability;
@@ -57,6 +59,7 @@ export interface PolicyOptions {
   paths: PathPolicy;
   allowProcessExec: boolean;
   allowNetwork: boolean;
+  networkRules?: NetworkPolicyRules;
   autonomy?: AutonomyLevel;
   availableCapabilities?: Capability[];
 }
@@ -234,15 +237,94 @@ export class PolicyService {
 
   private pruneExpiredGrants(): void {
     const now = Date.now();
+    let expired = false;
     for (const [id, grant] of this.grants) {
       if (grant.expiresAtMs !== undefined && now > grant.expiresAtMs) {
         this.grants.delete(id);
+        expired = true;
       }
+    }
+    if (expired) {
+      this.bumpEpoch();
     }
   }
 
   isCapabilityAvailable(capability: Capability): boolean {
     return this.availableCapabilities.has(capability);
+  }
+
+  isProcessExecEnabled(): boolean {
+    return this.options.allowProcessExec;
+  }
+
+  isNetworkEnabled(): boolean {
+    return this.options.allowNetwork;
+  }
+
+  getNetworkRules(): NetworkPolicyRules {
+    return {
+      allowPlainHttp: false,
+      ...(this.options.networkRules ?? {}),
+    };
+  }
+
+  evaluateNetworkDestination(
+    validated: ValidatedUrl,
+    context: {
+      runId: string;
+      sessionId?: string;
+      taskId?: string;
+      toolName?: string;
+      userInitiated: boolean;
+      actor: PolicyRequest["actor"];
+      origin?: RequestOrigin;
+      hopIndex: number;
+    },
+  ): void {
+    if (this.emergencyStopActive) {
+      throw new AelvoError("EMERGENCY_STOP", "Emergency stop is active");
+    }
+    if (!this.options.allowNetwork) {
+      throw new AelvoError("TOOL_DENIED", "Network tools are disabled by configuration");
+    }
+
+    const rules = this.getNetworkRules();
+    try {
+      validateNetworkUrl(validated.normalizedUrl, rules);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new AelvoError("TOOL_DENIED", reason, { cause: error });
+    }
+
+    // Revalidate active grants on redirects so revoked or host-scoped grants
+    // cannot follow redirects onto unauthorized origins.
+    if (context.hopIndex > 0) {
+      this.pruneExpiredGrants();
+      const matchingGrants = [...this.grants.values()].filter((g) => g.capabilities.includes("network"));
+      const hasRestrictedNetworkGrant = matchingGrants.some((g) => g.networkDestinations !== undefined);
+      if (hasRestrictedNetworkGrant || this.autonomyLevel === "high") {
+        const matched = this.matchesGrant({
+          capability: "network",
+          resource: validated.normalizedUrl,
+          destination: validated.normalizedUrl,
+          paths: [],
+          destructive: false,
+          runId: context.runId,
+          actor: context.actor,
+          userInitiated: context.userInitiated,
+          ...(context.sessionId === undefined ? {} : { sessionId: context.sessionId }),
+          ...(context.taskId === undefined ? {} : { taskId: context.taskId }),
+          ...(context.toolName === undefined ? {} : { toolName: context.toolName }),
+          ...(context.origin === undefined ? {} : { origin: context.origin }),
+        });
+        if (matched === undefined && hasRestrictedNetworkGrant) {
+          throw new AelvoError(
+            "TOOL_DENIED",
+            `Redirect destination host ${validated.hostname} is not authorized by active network grant`,
+          );
+        }
+      }
+    }
   }
 
   private matchesGrant(request: PolicyRequest): StoredPermissionGrant | undefined {
@@ -274,10 +356,25 @@ export class PolicyService {
       }
       if (grant.networkDestinations !== undefined) {
         const dest = request.destination ?? request.resource;
-        const match = grant.networkDestinations.some(
-          (host) => dest === host || dest.startsWith(`https://${host}`) || dest.startsWith(`http://${host}`),
-        );
-        if (!match) continue;
+        let hostname = dest;
+        if (dest.startsWith("web_search:")) {
+          const match = grant.networkDestinations.some(
+            (pattern) => pattern === "*" || pattern === dest || pattern === "google_search_grounding",
+          );
+          if (!match) continue;
+        } else {
+          if (dest.includes("://")) {
+            try {
+              hostname = new URL(dest).hostname;
+            } catch {
+              continue;
+            }
+          }
+          const match = grant.networkDestinations.some(
+            (pattern) => pattern === "*" || matchDomainPattern(hostname, pattern),
+          );
+          if (!match) continue;
+        }
       }
       return grant;
     }
@@ -338,6 +435,26 @@ export class PolicyService {
 
     if (request.capability === "network" && !this.options.allowNetwork) {
       return { ...base, verdict: "deny", reason: "Network tools are disabled by configuration" };
+    }
+
+    if (request.capability === "network") {
+      const dest = request.destination ?? request.resource;
+      if (request.destination === undefined && dest.startsWith("web_search:")) {
+        const secretSignal = findSensitiveOutboundSignal(dest);
+        if (secretSignal !== undefined) {
+          return { ...base, verdict: "deny", reason: `Outbound secret signal blocked: ${secretSignal}` };
+        }
+      } else {
+        try {
+          validateNetworkUrl(dest, this.getNetworkRules());
+        } catch (error) {
+          return {
+            ...base,
+            verdict: "deny",
+            reason: error instanceof Error ? error.message : String(error),
+          };
+        }
+      }
     }
 
     const activeGrant = this.matchesGrant(request);

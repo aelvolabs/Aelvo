@@ -13,6 +13,9 @@
   "license": "MIT",
   "author": "aelvolabs",
   "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/aelvolabs/Aelvo.git"
@@ -34,6 +37,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:install": "node --test tests/install/",
+    "build:sandbox": "cargo build --release --manifest-path sandbox_core/Cargo.toml",
+    "test:sandbox": "cargo test --manifest-path sandbox_core/Cargo.toml",
     "postinstall": "node bin/install.js",
     "verify": "npm run typecheck && npm run build && npm test",
     "prepublishOnly": "npm run verify"
@@ -44,8 +49,10 @@
   "files": [
     "dist/",
     "web/dist/",
+    "bin/",
     "sandbox_core/src/",
     "sandbox_core/Cargo.toml",
+    "sandbox_core/Cargo.lock",
     "README.md",
     "LICENSE",
     "!**/*.map",

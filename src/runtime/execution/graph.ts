@@ -625,6 +625,7 @@ export interface GraphRunResult {
 export interface GraphExecuteOptions {
   signal?: AbortSignal;
   maxWaves?: number;
+  maxConcurrent?: number;
   onEvent?: (event: GraphEvent) => void;
 }
 
@@ -700,18 +701,26 @@ export class GraphExecutionEngine {
           break;
         }
 
-        await Promise.all(
-          ready.map(async (nodeId) => {
+        const limit = Math.max(1, options.maxConcurrent ?? 8);
+        let cursor = 0;
+        const worker = async (): Promise<void> => {
+          while (cursor < ready.length) {
+            const idx = cursor;
+            cursor += 1;
+            const nodeId = ready[idx];
+            if (nodeId === undefined) continue;
             const node = this.graph.requireNode(nodeId);
             if (this.edgeConditionsPass(node)) {
+              this.applyIncomingTransformers(node);
               await this.runNode(node, context, completed, failed, options);
             } else {
               node.transition("skipped", "Incoming edge condition did not match");
               skipped.add(node.id);
             }
             settled.add(node.id);
-          }),
-        );
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(limit, ready.length) }, () => worker()));
       }
     } catch (error) {
       options.onEvent?.({
@@ -758,6 +767,20 @@ export class GraphExecutionEngine {
       if (!edge.condition.evaluate(output)) return false;
     }
     return true;
+  }
+
+  private applyIncomingTransformers(node: NodeDefinition): void {
+    for (const edge of this.graph.incoming(node.id)) {
+      if (Object.keys(edge.transformer.mappings).length === 0) continue;
+      const source = this.graph.requireNode(edge.source);
+      if (source.state !== "completed" || !isRecord(source.result)) continue;
+      const transformed = edge.transformer.apply(source.result);
+      for (const [targetKey, value] of Object.entries(transformed)) {
+        if (value !== undefined && !(targetKey in node.args)) {
+          node.args[targetKey] = value;
+        }
+      }
+    }
   }
 
   private async runNode(

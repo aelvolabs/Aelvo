@@ -60,6 +60,26 @@ export interface ProviderRequest {
   structuredOutput?: ProviderStructuredOutputRequest;
   toolChoice?: ProviderToolChoice;
   allowedTools?: string[];
+  /** Enable provider-managed Google Search grounding when explicitly requested. */
+  googleSearch?: boolean;
+}
+
+export interface ProviderGroundingChunk {
+  uri: string;
+  title?: string;
+  domain?: string;
+}
+
+export interface ProviderGroundingSupport {
+  segmentText?: string;
+  chunkIndices: number[];
+  confidenceScores?: number[];
+}
+
+export interface ProviderGroundingMetadata {
+  webSearchQueries?: string[];
+  chunks: ProviderGroundingChunk[];
+  supports?: ProviderGroundingSupport[];
 }
 
 export interface ProviderFunctionCall {
@@ -95,6 +115,7 @@ export interface ProviderResponse {
   responseId?: string;
   safetyRatings?: ProviderSafetyRating[];
   parsedStructured?: unknown;
+  grounding?: ProviderGroundingMetadata;
 }
 
 export interface ProviderStructuredResult<T> {
@@ -118,6 +139,7 @@ export interface ProviderCapabilityDetails {
   nativeAudio: CapabilitySupport;
   liveSession: CapabilitySupport;
   thinking: CapabilitySupport;
+  searchGrounding?: CapabilitySupport;
 }
 
 export interface ProviderCapabilities {
@@ -128,6 +150,7 @@ export interface ProviderCapabilities {
   structuredOutput?: CapabilitySupport;
   multimodalInput?: CapabilitySupport;
   thinking?: CapabilitySupport;
+  searchGrounding?: CapabilitySupport;
   inputTokenLimit?: number;
   outputTokenLimit?: number;
   knownModel?: boolean;

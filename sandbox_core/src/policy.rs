@@ -34,16 +34,14 @@ impl PolicyDecision {
 
 /// Default set of explicitly allowed command base names.
 /// Only commands whose base name is in this set may be executed.
-/// Any command not in this set is denied by default.
+/// Shell interpreters (cmd, sh, bash, powershell) are intentionally excluded
+/// to prevent arbitrary shell-command smuggling.
 const DEFAULT_ALLOWED_COMMANDS: &[&str] = &[
-    // Shell built-ins and utilities
-    "echo", "cat", "type", "dir", "more", "sort", "find", "findstr",
-    "where", "which", "head", "tail", "wc", "tee",
+    // Safe non-shell inspection & utilities
+    "echo", "cat", "type", "more", "sort", "find", "findstr",
+    "where", "which", "head", "tail", "wc", "tee", "hostname", "whoami",
     // Navigation and inspection
-    "ls", "pwd", "cd",
-    // File operations (safe subset)
-    "cp", "copy", "move", "ren", "mkdir", "rmdir",
-    "touch", "chmod", "attrib",
+    "ls", "pwd",
     // Development tools
     "python", "python3", "node", "npm", "npx", "pnpm", "yarn",
     "cargo", "rustc", "rustup",
@@ -53,17 +51,11 @@ const DEFAULT_ALLOWED_COMMANDS: &[&str] = &[
     // Version control
     "git",
     // Text processing
-    "grep", "findstr", "awk", "sed",
-    // Compression
-    "tar", "gzip", "gunzip", "zip", "unzip",
-    // Network (safe inspection)
+    "grep", "awk", "sed",
+    // Network (explicit binary invocation only when policy permits)
     "ping", "curl", "wget", "nslookup",
     // Process inspection
-    "ps", "tasklist", "top", "htop",
-    // Rust/Cargo build chain
-    "cmd", "sh", "bash", "powershell",
-    // Windows-specific
-    "xcopy", "robocopy",
+    "ps", "tasklist",
     // File content search
     "rg", "ripgrep",
 ];
@@ -140,24 +132,18 @@ impl PolicyEngine {
     /// Evaluate a complete action request against policy.
     pub fn evaluate(&self, req: &Request, jail: &FsJail) -> PolicyDecision {
         match req.action.as_str() {
+            "probe" => PolicyDecision::Allowed,
             "read_file" | "read_file_range" | "grep_file"
             | "resolve_path" | "list_directory" => {
-                // Read/path-resolution operations: the resolved path must stay
-                // within the jail. resolve_path/list_directory only canonicalize
-                // and verify a path (no data is read), so they are treated the
-                // same as read operations for policy purposes.
                 let path = req.params.get("path")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 self.evaluate_path_operation(path, jail, false)
             }
             "search_code" | "find_files" | "project_tree" => {
-                // Workspace-wide read operations: always allowed (jail boundary
-                // is enforced by the handler functions using jail.workspace_root())
                 PolicyDecision::Allowed
             }
             "write_atomic" | "edit_file_block" | "delete_file" => {
-                // Write operations: must have write_mode, path within jail
                 if !req.write_mode {
                     return PolicyDecision::Denied("Write mode is disabled by the caller. Set write_mode=true to enable writes.".into());
                 }
@@ -166,15 +152,103 @@ impl PolicyEngine {
                     .unwrap_or("");
                 self.evaluate_path_operation(path, jail, true)
             }
-            "execute_command" | "bash_exec" => {
-                let command = req.params.get("command")
+            "execute_process" => {
+                let executable = req.params.get("executable")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                self.evaluate_command(command)
+                let args: Vec<String> = req.params.get("args")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let caller_allowed = req.allowed_executables.as_deref();
+                self.evaluate_process_exec(executable, &args, caller_allowed)
             }
             _ => {
-                PolicyDecision::Denied(format!("Unknown action '{}'. No policy rule applies.", req.action))
+                PolicyDecision::Denied(format!("Unknown or unsupported action '{}'. No policy rule applies.", req.action))
             }
+        }
+    }
+
+    /// Validate structured process execution (`executable` + explicit `args`, no shell).
+    pub fn evaluate_process_exec(
+        &self,
+        executable: &str,
+        args: &[String],
+        caller_allowed: Option<&[String]>,
+    ) -> PolicyDecision {
+        let trimmed = executable.trim();
+        if trimmed.is_empty() {
+            return PolicyDecision::Denied("Executable must not be empty.".into());
+        }
+        if trimmed.contains('\0') || trimmed.chars().any(|c| c.is_control()) {
+            return PolicyDecision::Denied("Executable contains control characters.".into());
+        }
+        if trimmed.contains("..") {
+            return PolicyDecision::Denied("Executable path must not contain traversal ('..').".into());
+        }
+        if args.iter().any(|a| a.contains('\0')) {
+            return PolicyDecision::Denied("Process argument contains null byte.".into());
+        }
+
+        let base_name = std::path::Path::new(trimmed)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(trimmed)
+            .to_lowercase();
+
+        // Never auto-allow shell interpreters without explicit caller authorization.
+        if matches!(
+            base_name.as_str(),
+            "cmd" | "sh" | "bash" | "zsh" | "fish" | "powershell" | "pwsh" | "wscript" | "cscript" | "mshta"
+        ) {
+            return PolicyDecision::Denied(format!(
+                "Shell interpreter '{}' is blocked in native sandbox execution.",
+                base_name
+            ));
+        }
+
+        // Check full command + args against blocked destructive/injection patterns.
+        let joined = if args.is_empty() {
+            trimmed.to_string()
+        } else {
+            format!("{} {}", trimmed, args.join(" "))
+        };
+        for pattern in &self.blocked_patterns {
+            if pattern.is_match(&joined) {
+                return PolicyDecision::Denied(format!(
+                    "Process invocation contains blocked pattern: '{}'",
+                    pattern.as_str()
+                ));
+            }
+        }
+
+        // If caller provided an explicit allowlist, it overrides (narrowed) default set cleanly.
+        if let Some(allowed) = caller_allowed {
+            let allowed_set: HashSet<String> = allowed.iter().map(|s| s.to_lowercase()).collect();
+            let file_name = std::path::Path::new(trimmed)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(trimmed)
+                .to_lowercase();
+            if allowed_set.contains(&trimmed.to_lowercase())
+                || allowed_set.contains(&file_name)
+                || allowed_set.contains(&base_name)
+            {
+                return PolicyDecision::Allowed;
+            }
+            return PolicyDecision::Denied(format!(
+                "Executable '{}' is not in the caller-approved executable list.",
+                trimmed
+            ));
+        }
+
+        if self.allowed_commands.contains(&base_name) {
+            PolicyDecision::Allowed
+        } else {
+            PolicyDecision::Denied(format!(
+                "Executable '{}' is not in the allowed command list.",
+                base_name
+            ))
         }
     }
 
@@ -451,10 +525,18 @@ mod tests {
         let e = engine();
         for action in ["resolve_path", "list_directory"] {
             let req = crate::Request {
+                protocol_version: 1,
+                request_id: "req_1".to_string(),
+                execution_id: "exec_1".to_string(),
                 action: action.to_string(),
                 workspace_root: jail.workspace_root().to_string_lossy().to_string(),
                 repo_root: jail.workspace_root().to_string_lossy().to_string(),
+                approved_directories: Vec::new(),
+                state_dir: None,
                 write_mode: false,
+                deadline_ms: None,
+                limits: None,
+                allowed_executables: None,
                 params: serde_json::json!({ "path": "." }),
             };
             let d = e.evaluate(&req, jail);
@@ -472,13 +554,30 @@ mod tests {
         let jail = &tj.jail;
         let e = engine();
         let req = crate::Request {
+            protocol_version: 1,
+            request_id: "req_2".to_string(),
+            execution_id: "exec_2".to_string(),
             action: "resolve_path".to_string(),
             workspace_root: jail.workspace_root().to_string_lossy().to_string(),
             repo_root: jail.workspace_root().to_string_lossy().to_string(),
+            approved_directories: Vec::new(),
+            state_dir: None,
             write_mode: false,
+            deadline_ms: None,
+            limits: None,
+            allowed_executables: None,
             params: serde_json::json!({ "path": "../etc/passwd" }),
         };
         let d = e.evaluate(&req, jail);
         assert!(!d.is_allowed(), "resolve_path traversal must be denied");
+    }
+
+    #[test]
+    fn shell_interpreters_are_blocked_in_process_exec() {
+        let e = engine();
+        for shell in ["cmd", "cmd.exe", "sh", "bash", "powershell", "pwsh"] {
+            let d = e.evaluate_process_exec(shell, &["--help".into()], None);
+            assert!(!d.is_allowed(), "shell must be blocked: {shell}");
+        }
     }
 }

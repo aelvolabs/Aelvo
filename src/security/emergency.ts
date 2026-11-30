@@ -13,6 +13,8 @@ export interface EmergencyStopTargets {
   cancelAllRuns: () => number;
   invalidateLiveSessions: (reason: string) => void;
   invalidateToolCache: () => number;
+  abortNativeProcesses?: () => number;
+  abortNetworkRequests?: () => number;
   publishEvent: (event: RuntimeEvent) => void;
 }
 
@@ -21,6 +23,8 @@ export interface EmergencyStopReceipt {
   cancelledRuns: number;
   revokedApprovals: number;
   clearedCacheEntries: number;
+  abortedNativeProcesses: number;
+  abortedNetworkRequests: number;
   policyEpoch: number;
 }
 
@@ -52,6 +56,8 @@ export class EmergencyStopController {
 
     const preCleared = this.targets.invalidateToolCache();
     this.targets.policy.setEmergencyStop(true, actor);
+    const abortedNativeProcesses = this.targets.abortNativeProcesses?.() ?? 0;
+    const abortedNetworkRequests = this.targets.abortNetworkRequests?.() ?? 0;
     const revokedApprovals = this.targets.approvals.revokeAll(`Emergency stop: ${reason}`);
     const cancelledRuns = this.targets.cancelAllRuns();
     this.targets.invalidateLiveSessions(`Emergency stop: ${reason}`);
@@ -65,6 +71,8 @@ export class EmergencyStopController {
       detail: {
         revokedApprovals,
         cancelledRuns,
+        abortedNativeProcesses,
+        abortedNetworkRequests,
         clearedCacheEntries,
         policyEpoch: this.targets.policy.policyEpoch,
       },
@@ -76,6 +84,8 @@ export class EmergencyStopController {
       cancelledRuns,
       revokedApprovals,
       clearedCacheEntries,
+      abortedNativeProcesses,
+      abortedNetworkRequests,
       policyEpoch: this.targets.policy.policyEpoch,
     };
   }
@@ -108,6 +118,8 @@ export class EmergencyStopController {
       cancelledRuns: 0,
       revokedApprovals: 0,
       clearedCacheEntries,
+      abortedNativeProcesses: 0,
+      abortedNetworkRequests: 0,
       policyEpoch: this.targets.policy.policyEpoch,
     };
   }

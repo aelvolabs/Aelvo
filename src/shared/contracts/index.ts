@@ -82,6 +82,50 @@ export const VerificationResultSchema = z.object({
 });
 export type VerificationResult = z.infer<typeof VerificationResultSchema>;
 
+export const ToolCategorySchema = z.enum([
+  "filesystem",
+  "analysis",
+  "execution",
+  "memory",
+  "integration",
+  "system",
+  "utility",
+]);
+export type ToolCategory = z.infer<typeof ToolCategorySchema>;
+
+export const ExecutionStrategySchema = z.enum(["direct", "queued", "parallel", "conditional"]);
+export type ExecutionStrategy = z.infer<typeof ExecutionStrategySchema>;
+
+export const DetailedToolStatusSchema = z.enum([
+  "succeeded",
+  "failed",
+  "denied",
+  "approval_required",
+  "cancelled",
+  "timed_out",
+  "dependency_blocked",
+  "unavailable",
+  "effect_uncertain",
+]);
+export type DetailedToolExecutionStatus = z.infer<typeof DetailedToolStatusSchema>;
+
+export const CacheStatusSchema = z.enum(["hit", "miss", "bypassed", "ineligible"]);
+export type CacheStatus = z.infer<typeof CacheStatusSchema>;
+
+export const VerificationStatusSchema = z.enum(["verified", "failed", "skipped", "not_applicable"]);
+export type VerificationStatus = z.infer<typeof VerificationStatusSchema>;
+
+export const SideEffectCertaintySchema = z.enum(["certain_none", "certain_committed", "uncertain"]);
+export type SideEffectCertainty = z.infer<typeof SideEffectCertaintySchema>;
+
+export const CancellationOutcomeSchema = z.enum([
+  "none",
+  "before_execution",
+  "during_execution",
+  "already_completed",
+]);
+export type CancellationOutcome = z.infer<typeof CancellationOutcomeSchema>;
+
 export const ToolExecutionStatusSchema = z.enum([
   "succeeded",
   "failed",
@@ -94,11 +138,22 @@ export type ToolExecutionStatus = z.infer<typeof ToolExecutionStatusSchema>;
 export interface ToolExecutionRecord {
   call: ToolCall;
   status: ToolExecutionStatus;
+  resultStatus?: DetailedToolExecutionStatus;
+  requestId?: string;
+  executionId?: string;
+  origin?: RequestOrigin;
   outcome?: ToolOutcome;
   error?: { code: string; message: string };
   approval?: ApprovalRequest;
   durationMs: number;
+  queueWaitMs?: number;
   attempts: number;
+  cached?: boolean;
+  cacheStatus?: CacheStatus;
+  verificationStatus?: VerificationStatus;
+  sideEffectCertainty?: SideEffectCertainty;
+  cancellationOutcome?: CancellationOutcome;
+  auditEventId?: string;
 }
 
 export const ApprovalRequestSchema = z.object({

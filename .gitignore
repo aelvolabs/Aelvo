@@ -5,7 +5,7 @@
 *.env
 auth.json
 *.key
-REPORT_ANALYZE.md
+REPORT_*.md
 
 
 # 2. Local State & Project Data
@@ -25,7 +25,7 @@ chroma_db/
 global_anchor.md
 backups/
 dump.py
-benchmarks/
+/benchmarks/
 sandbox_audit.jsonl
 
 # 3. Python Artifacts
@@ -58,19 +58,17 @@ wheels/
 Thumbs.db
 *.log
 *.tmp
-
-generator.py
 web/node_modules/
-
-# 5. Terminal-bench harness artifacts (keep agents, reports, patches tracked)
-aelvo_bench/
 
 # SQLite sidecars (may contain credential data)
 *.db-shm
 *.db-wal
 *.db-journal
 
-# Archived legacy Python implementation (local reference only)
+# Archived legacy Python implementation & reference snapshot (local only)
 /archive/
-AELVO*.md
-AELVO*.json
+/lumas/
+AELVO_*.md
+AELVO_*.json
+LUMAS_*.md
+LUMAS_*.json

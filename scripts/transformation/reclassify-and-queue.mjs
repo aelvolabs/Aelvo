@@ -41,11 +41,16 @@ const T = {
   providerTypes: "src/intelligence/providers/types.ts",
   tasks: "src/tasks/service.ts",
   modelParser: "src/intelligence/parsing/model-output.ts",
+  credentialValidation: "src/security/credentials/validation.ts",
+  credentialProvider: "src/security/credentials/provider.ts",
+  credentials: "src/security/credentials/service.ts",
 };
 
 const exactPartial = {
   "core/startup.py": [T.app, "AelvoApplication", "Composition/startup behavior is represented by the Node composition root."],
   "core/orchestration/parser.py": [T.modelParser, "parseModelOutput", "Fenced/direct/embedded JSON tool-call parsing and kernel-command typing ported; native function calling remains primary."],
+  "auth/cred_storage.py": [T.credentials, "CredentialService", "OS-backed secret storage, metadata lifecycle, expiration and environment migration ported; Python AES vault/passphrase auto-lock replaced deliberately."],
+  "auth/types.py": [T.providerTypes, "ProviderGateway", "General provider contracts retained; the credential type/value model is adapted into validation and OS storage."],
   "core/system_prompt.py": [T.context, "BASE_SYSTEM", "Personal-runtime system prompt retained; coding-specialist prompt content removed."],
   "config/__init__.py": [T.config, "loadConfig", "Environment/path/model configuration ported; legacy keys not all mapped."],
   "cli/app.py": [T.cli, "main", "Node CLI replaces the Python application shell; command parity is intentional partial."],
@@ -90,6 +95,58 @@ const environmentBlocked = {
 };
 
 const addedSymbolMappings = [
+  {
+    original_path: "archive/auth/cred_storage.py",
+    original_symbol: "CredentialStore",
+    target_path: T.credentials,
+    target_symbol: "CredentialService",
+    preserved_behaviors: ["secret storage and retrieval", "provider-independent lifecycle", "metadata without secret values", "expiration validation", "delete/update"],
+    intentionally_removed_behaviors: ["AES/Fernet vault and machine-ID key derivation", "passphrase unlock and auto-lock", "separate credential audit table"],
+    behavioral_differences: ["OS keychain/DPAPI/Secret Service replaces Python-managed encryption", "SQLite stores metadata only, never ciphertext", "per-access usage counters retained"],
+    tests: ["tests/ts/credentials.test.ts"],
+    verification_status: "verified",
+    evidence: ["10 credential tests plus real Windows DPAPI CLI smoke"],
+    blockers: ["macOS Keychain and Linux Secret Service execution not available on this host"],
+  },
+  {
+    original_path: "archive/auth/auth/api_key.py",
+    original_symbol: "APIKeyValidator",
+    target_path: T.credentialValidation,
+    target_symbol: "validateCredentialSecret",
+    preserved_behaviors: ["empty/short key rejection", "placeholder rejection", "provider-aware Google format validation", "safe hinting"],
+    intentionally_removed_behaviors: ["provider pattern table for the retired 22-provider framework"],
+    behavioral_differences: ["returns typed validation results", "Google is the only live provider"],
+    tests: ["tests/ts/credentials.test.ts"],
+    verification_status: "verified",
+    evidence: ["credential validation tests"],
+    blockers: [],
+  },
+  {
+    original_path: "archive/auth/auth/api_key.py",
+    original_symbol: "APIKeyAuth",
+    target_path: T.credentialProvider,
+    target_symbol: "resolveGoogleApiKey",
+    preserved_behaviors: ["environment resolution", "store fallback", "explicit precedence", "no secret logging"],
+    intentionally_removed_behaviors: ["multi-provider auth registry and OAuth/browser flows"],
+    behavioral_differences: ["environment overrides store instead of store-first", "Google is the only live provider"],
+    tests: ["tests/ts/credentials.test.ts"],
+    verification_status: "verified",
+    evidence: ["provider precedence, malformed-key and stored-key startup tests"],
+    blockers: [],
+  },
+  {
+    original_path: "archive/auth/types.py",
+    original_symbol: "Credential",
+    target_path: T.credentials,
+    target_symbol: "CredentialMetadata",
+    preserved_behaviors: ["credential type", "label", "expiration", "usage metadata"],
+    intentionally_removed_behaviors: ["secret value in the metadata model"],
+    behavioral_differences: ["the value lives only in the OS backend; metadata is safe to list"],
+    tests: ["tests/ts/credentials.test.ts"],
+    verification_status: "verified",
+    evidence: ["metadata/list assertions confirm the value is absent"],
+    blockers: [],
+  },
   {
     original_path: "archive/core/orchestration/parser.py",
     original_symbol: "parse_llm_output",
@@ -193,6 +250,14 @@ function isPackageInit(path) {
 function refine(module) {
   const path = module.original_path.replace(/^archive\//, "");
   const previous = module.disposition;
+  if (path === "auth/auth/api_key.py") {
+    return {
+      status: "PARTIALLY_PORTED",
+      target: T.credentialValidation,
+      symbol: "validateCredentialSecret",
+      reason: "General key validation and Google resolution are ported; the obsolete multi-provider auth registry is intentionally removed.",
+    };
+  }
   if (previous === "INTENTIONALLY_REMOVED") {
     return { status: "INTENTIONALLY_REMOVED", target: null, symbol: null, reason: "Excluded by the approved subsystem selection." };
   }
@@ -254,6 +319,19 @@ for (const module of mapping.modules) {
   module.target_path = result.target;
   module.target_symbol = result.symbol;
   module.rationale = result.reason;
+  const sourcePath = module.original_path.replace(/^archive\//, "");
+  if (sourcePath === "auth/cred_storage.py" || sourcePath === "auth/auth/api_key.py") {
+    module.evidence = [
+      `Archived source: ${module.original_path}`,
+      "tests/ts/credentials.test.ts",
+      "Real Windows DPAPI CLI set/list/check/delete and doctor smoke passed.",
+    ];
+    module.tests = ["tests/ts/credentials.test.ts"];
+    module.blockers = [
+      "macOS Keychain and Linux Secret Service execution not available on this host.",
+      "Live Google authentication requires an authorized API key.",
+    ];
+  }
   if (result.status === "INTENTIONALLY_REMOVED") {
     module.verification_status = "not_applicable";
     module.blockers = [];
@@ -262,6 +340,12 @@ for (const module of mapping.modules) {
     module.blockers = [environmentBlocked[module.original_path.replace(/^archive\//, "")]?.cause ?? result.reason];
   } else if (result.status === "PARTIALLY_PORTED") {
     module.verification_status = "partial";
+    if (sourcePath === "auth/cred_storage.py" || sourcePath === "auth/auth/api_key.py") {
+      module.blockers = [
+        "macOS Keychain and Linux Secret Service execution not available on this host.",
+        "Live Google authentication requires an authorized API key.",
+      ];
+    }
   } else if (result.status === "VERIFIED_PORT") {
     module.verification_status = "verified";
     module.blockers = [];
@@ -381,7 +465,7 @@ writeFileSync(
   JSON.stringify(
     {
       schema: "aelvo-implementation-queue/1",
-      generated_at: "2026-11-24",
+      generated_at: "2026-11-25",
       source: ["AELVO_PORT_MAPPING.json", "AELVO_DEPENDENCY_GRAPH.json", "AELVO_MODULE_INVENTORY.json"],
       summary: {
         entries: order.length,

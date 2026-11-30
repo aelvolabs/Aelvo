@@ -68,6 +68,8 @@ impl Limits {
 pub trait ResourceGovernorImpl: Send {
     /// Apply resource limits to a process identified by PID.
     fn enforce(&self, pid: u32) -> Result<(), String>;
+    /// Immediately terminate the supervised process (and all descendants on Windows Job Object).
+    fn terminate_all(&self, pid: u32) -> Result<(), String>;
     fn limits(&self) -> &Limits;
     fn check_handle_limit(&self, pid: u32) -> Result<(bool, u32, u32), String>;
 }
@@ -104,15 +106,32 @@ mod win_impl {
     const PROCESS_TERMINATE: DWORD = 0x0001;
     const PROCESS_QUERY_INFORMATION: DWORD = 0x0400;
     const PROCESS_SET_QUOTA: DWORD = 0x0100;
+    const THREAD_SUSPEND_RESUME: DWORD = 0x0002;
+    const TH32CS_SNAPTHREAD: DWORD = 0x00000004;
+    const INVALID_HANDLE_VALUE: isize = -1;
 
     // ── JOB_OBJECT_LIMIT flags ──────────────────────────────────────
     const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: DWORD = 0x00000008;
     const JOB_OBJECT_LIMIT_PROCESS_TIME: DWORD = 0x00000002;
     const JOB_OBJECT_LIMIT_PROCESS_MEMORY: DWORD = 0x00000100;
+    const JOB_OBJECT_LIMIT_JOB_MEMORY: DWORD = 0x00000200;
     const JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION: DWORD = 0x00000400;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: DWORD = 0x00002000;
 
     // ── JobObjectInfoClass ──────────────────────────────────────────
     const JOB_OBJECT_INFO_CLASS_EXTENDED_LIMITS: DWORD = 9;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct THREADENTRY32 {
+        dwSize: DWORD,
+        cntUsage: DWORD,
+        th32ThreadID: DWORD,
+        th32OwnerProcessID: DWORD,
+        tpBasePri: i32,
+        tpDeltaPri: i32,
+        dwFlags: DWORD,
+    }
 
     // ── Windows API structs (repr(C) to match C ABI) ────────────────
 
@@ -187,6 +206,36 @@ mod win_impl {
             hProcess: HANDLE,
             pdwHandleCount: LPDWORD,
         ) -> BOOL;
+
+        fn TerminateJobObject(
+            hJob: HANDLE,
+            uExitCode: u32,
+        ) -> BOOL;
+
+        fn CreateToolhelp32Snapshot(
+            dwFlags: DWORD,
+            th32ProcessID: DWORD,
+        ) -> HANDLE;
+
+        fn Thread32First(
+            hSnapshot: HANDLE,
+            lpte: *mut THREADENTRY32,
+        ) -> BOOL;
+
+        fn Thread32Next(
+            hSnapshot: HANDLE,
+            lpte: *mut THREADENTRY32,
+        ) -> BOOL;
+
+        fn OpenThread(
+            dwDesiredAccess: DWORD,
+            bInheritHandle: BOOL,
+            dwThreadId: DWORD,
+        ) -> HANDLE;
+
+        fn ResumeThread(
+            hThread: HANDLE,
+        ) -> DWORD;
     }
 
     // ── Windows ResourceGovernor ────────────────────────────────────
@@ -216,17 +265,21 @@ mod win_impl {
                 info.BasicLimitInformation.PerProcessUserTimeLimit =
                     (limits.cpu_time_seconds as i64) * 10_000_000;
 
-                // Per-process memory limit
+                // Per-process and whole-job memory limits
                 info.ProcessMemoryLimit = limits.memory_bytes as SIZE_T;
+                info.JobMemoryLimit = limits.memory_bytes as SIZE_T;
 
                 // Active process limit
                 info.BasicLimitInformation.ActiveProcessLimit = limits.max_processes;
 
-                // Combine limit flags
+                // Kill entire job tree if sandbox closes unexpectedly, enforce
+                // memory, CPU, active process caps, and die on unhandled faults.
                 info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS
                     | JOB_OBJECT_LIMIT_PROCESS_TIME
                     | JOB_OBJECT_LIMIT_PROCESS_MEMORY
-                    | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+                    | JOB_OBJECT_LIMIT_JOB_MEMORY
+                    | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+                    | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 
                 let result = SetInformationJobObject(
                     job_handle,
@@ -279,6 +332,16 @@ mod win_impl {
             }
         }
 
+        fn terminate_all(&self, _pid: u32) -> Result<(), String> {
+            unsafe {
+                let res = TerminateJobObject(self.job_handle, 1);
+                if res == FALSE {
+                    return Err("TerminateJobObject failed".into());
+                }
+                Ok(())
+            }
+        }
+
         fn limits(&self) -> &Limits {
             &self.limits
         }
@@ -315,7 +378,45 @@ mod win_impl {
             }
         }
     }
+
+    /// Resume all suspended threads belonging to `pid` (called after Job Object assignment).
+    pub fn resume_process_threads(pid: u32) -> Result<usize, String> {
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap as isize == INVALID_HANDLE_VALUE || snap.is_null() {
+                return Err("CreateToolhelp32Snapshot failed".into());
+            }
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as DWORD;
+            let mut resumed = 0usize;
+            if Thread32First(snap, &mut entry) != FALSE {
+                loop {
+                    if entry.th32OwnerProcessID == pid {
+                        let th = OpenThread(THREAD_SUSPEND_RESUME, FALSE, entry.th32ThreadID);
+                        if !th.is_null() {
+                            if ResumeThread(th) != u32::MAX {
+                                resumed += 1;
+                            }
+                            CloseHandle(th);
+                        }
+                    }
+                    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as DWORD;
+                    if Thread32Next(snap, &mut entry) == FALSE {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+            if resumed == 0 {
+                return Err(format!("No threads resumed for suspended PID {}", pid));
+            }
+            Ok(resumed)
+        }
+    }
 }
+
+#[cfg(target_os = "windows")]
+pub use win_impl::resume_process_threads;
 
 // ─────────────────────────────────────────────────────────────────────
 // Unix implementation via setrlimit — limits applied in pre_exec hook
@@ -339,7 +440,16 @@ mod unix_impl {
 
     impl ResourceGovernorImpl for UnixResourceGovernor {
         fn enforce(&self, _pid: u32) -> Result<(), String> {
-            // setrlimit applied in pre_exec hook in process.rs — no-op here
+            // setrlimit + setpgid applied in pre_exec hook in process.rs
+            Ok(())
+        }
+
+        fn terminate_all(&self, pid: u32) -> Result<(), String> {
+            unsafe {
+                if libc::kill(-(pid as i32), libc::SIGKILL) != 0 {
+                    let _ = libc::kill(pid as i32, libc::SIGKILL);
+                }
+            }
             Ok(())
         }
 

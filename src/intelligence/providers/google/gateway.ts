@@ -39,6 +39,9 @@ import type {
   ProviderCapabilities,
   ProviderFunctionCall,
   ProviderGateway,
+  ProviderGroundingChunk,
+  ProviderGroundingMetadata,
+  ProviderGroundingSupport,
   ProviderMessage,
   ProviderModelMetadata,
   ProviderPart,
@@ -432,6 +435,79 @@ function extractPartsFromResponse(response: GenerateContentResponse): {
   return { text: fallbackText, reasoning: "", calls };
 }
 
+function extractGroundingMetadata(response: GenerateContentResponse): ProviderGroundingMetadata | undefined {
+  const raw = response.candidates?.[0]?.groundingMetadata;
+  if (raw === undefined || raw === null) return undefined;
+
+  const chunks: ProviderGroundingChunk[] = [];
+  if (Array.isArray(raw.groundingChunks)) {
+    for (const chunk of raw.groundingChunks) {
+      const uri = chunk?.web?.uri;
+      if (typeof uri === "string" && uri.length > 0) {
+        chunks.push({
+          uri,
+          ...(typeof chunk.web?.title === "string" && chunk.web.title.length > 0 ? { title: chunk.web.title } : {}),
+          ...(typeof chunk.web?.domain === "string" && chunk.web.domain.length > 0 ? { domain: chunk.web.domain } : {}),
+        });
+      }
+    }
+  }
+
+  const queries = Array.isArray(raw.webSearchQueries)
+    ? raw.webSearchQueries.filter((q): q is string => typeof q === "string" && q.length > 0)
+    : undefined;
+
+  const supports: ProviderGroundingSupport[] = [];
+  if (Array.isArray(raw.groundingSupports)) {
+    for (const sup of raw.groundingSupports) {
+      const indices = Array.isArray(sup?.groundingChunkIndices)
+        ? sup.groundingChunkIndices.filter((n): n is number => typeof n === "number" && Number.isInteger(n) && n >= 0)
+        : [];
+      if (indices.length > 0 || (typeof sup?.segment?.text === "string" && sup.segment.text.length > 0)) {
+        const scores = Array.isArray(sup?.confidenceScores)
+          ? sup.confidenceScores.filter((s): s is number => typeof s === "number")
+          : undefined;
+        supports.push({
+          ...(typeof sup?.segment?.text === "string" && sup.segment.text.length > 0 ? { segmentText: sup.segment.text } : {}),
+          chunkIndices: indices,
+          ...(scores !== undefined && scores.length > 0 ? { confidenceScores: scores } : {}),
+        });
+      }
+    }
+  }
+
+  if (chunks.length === 0 && (queries === undefined || queries.length === 0) && supports.length === 0) {
+    return undefined;
+  }
+
+  return {
+    ...(queries !== undefined && queries.length > 0 ? { webSearchQueries: queries } : {}),
+    chunks,
+    ...(supports.length > 0 ? { supports } : {}),
+  };
+}
+
+function mergeGroundingMetadata(
+  existing: ProviderGroundingMetadata | undefined,
+  incoming: ProviderGroundingMetadata | undefined,
+): ProviderGroundingMetadata | undefined {
+  if (incoming === undefined) return existing;
+  if (existing === undefined) return incoming;
+
+  const querySet = new Set([...(existing.webSearchQueries ?? []), ...(incoming.webSearchQueries ?? [])]);
+  const chunkMap = new Map<string, ProviderGroundingChunk>();
+  for (const chunk of [...existing.chunks, ...incoming.chunks]) {
+    chunkMap.set(chunk.uri, chunk);
+  }
+  const supports = [...(existing.supports ?? []), ...(incoming.supports ?? [])];
+
+  return {
+    ...(querySet.size > 0 ? { webSearchQueries: [...querySet] } : {}),
+    chunks: [...chunkMap.values()],
+    ...(supports.length > 0 ? { supports } : {}),
+  };
+}
+
 function toThinkingLevel(level: "MINIMAL" | "LOW" | "MEDIUM" | "HIGH"): ThinkingLevel {
   switch (level) {
     case "MINIMAL":
@@ -642,9 +718,10 @@ export class GoogleGateway implements ProviderGateway {
       };
     }
 
+    const sdkTools: Array<Record<string, unknown>> = [];
     if (request.tools.length > 0 && request.toolChoice !== "none") {
       const declarations = toGeminiFunctionDeclarations(request.tools, metadata);
-      config.tools = [{ functionDeclarations: declarations }];
+      sdkTools.push({ functionDeclarations: declarations });
       if (request.toolChoice !== undefined || (request.allowedTools !== undefined && request.allowedTools.length > 0)) {
         config.toolConfig = {
           functionCallingConfig: {
@@ -657,6 +734,14 @@ export class GoogleGateway implements ProviderGateway {
       config.toolConfig = {
         functionCallingConfig: { mode: FunctionCallingConfigMode.NONE },
       };
+    }
+
+    if (request.googleSearch === true && request.toolChoice !== "none") {
+      sdkTools.push({ googleSearch: {} });
+    }
+
+    if (sdkTools.length > 0) {
+      config.tools = sdkTools as unknown as NonNullable<GenerateContentConfig["tools"]>;
     }
 
     if (request.structuredOutput !== undefined) {
@@ -720,6 +805,7 @@ export class GoogleGateway implements ProviderGateway {
         const extracted = extractPartsFromResponse(response);
         const usage = extractUsage(response.usageMetadata);
         const safetyRatings = extractSafetyRatings(response);
+        const grounding = extractGroundingMetadata(response);
 
         const parsedStructured =
           !skipStructuredValidation && request.structuredOutput !== undefined
@@ -738,6 +824,7 @@ export class GoogleGateway implements ProviderGateway {
           ...(response.responseId === undefined ? {} : { responseId: response.responseId }),
           ...(safetyRatings === undefined ? {} : { safetyRatings }),
           ...(parsedStructured === undefined ? {} : { parsedStructured }),
+          ...(grounding === undefined ? {} : { grounding }),
         };
 
         this.recordMetrics("generate", Date.now() - startMs, usage, "ok");
@@ -885,6 +972,7 @@ export class GoogleGateway implements ProviderGateway {
         let modelVersion: string | undefined;
         let responseId: string | undefined;
         let safetyRatings: ProviderSafetyRating[] | undefined;
+        let grounding: ProviderGroundingMetadata | undefined;
         let sawAnyCandidate = false;
         let recordedTtfb = false;
 
@@ -937,6 +1025,7 @@ export class GoogleGateway implements ProviderGateway {
           if (chunk.responseId !== undefined) responseId = chunk.responseId;
           const chunkSafety = extractSafetyRatings(chunk);
           if (chunkSafety !== undefined) safetyRatings = chunkSafety;
+          grounding = mergeGroundingMetadata(grounding, extractGroundingMetadata(chunk));
         }
 
         if (abortCtx.signal.aborted) {
@@ -967,6 +1056,7 @@ export class GoogleGateway implements ProviderGateway {
             ...(responseId === undefined ? {} : { responseId }),
             ...(safetyRatings === undefined ? {} : { safetyRatings }),
             ...(parsedStructured === undefined ? {} : { parsedStructured }),
+            ...(grounding === undefined ? {} : { grounding }),
           },
         };
         return;

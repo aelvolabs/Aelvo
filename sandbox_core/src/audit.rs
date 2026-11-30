@@ -58,20 +58,21 @@ impl SecurityEvent {
 
 /// Known patterns for secrets that must be redacted from audit logs.
 const SECRET_PATTERNS: &[&str] = &[
-    r"sk_live_[a-zA-Z0-9]{24,}",       // Stripe live secret key
-    r"sk_test_[a-zA-Z0-9]{24,}",       // Stripe test secret key
-    r"pk_live_[a-zA-Z0-9]{24,}",       // Stripe live publishable key
-    r"gh[pousr]_[A-Za-z0-9_]{36,}",    // GitHub tokens (ghp_, gho_, ghu_, ghs_, ghr_)
-    r"ghp_[a-zA-Z0-9]{36,}",           // GitHub personal access token
-    r"xox[bapr]-[a-zA-Z0-9-]{24,}",    // Slack tokens
-    r"AKIA[0-9A-Z]{16}",               // AWS access key ID
+    r"AIza[0-9A-Za-z_-]{30,}",                              // Google / Gemini API keys
+    r"sk-ant-[A-Za-z0-9_-]{16,}",                           // Anthropic keys
+    r"sk-[A-Za-z0-9_-]{16,}",                               // Generic sk- keys
+    r"sk_live_[a-zA-Z0-9]{24,}",                            // Stripe live secret key
+    r"sk_test_[a-zA-Z0-9]{24,}",                            // Stripe test secret key
+    r"pk_live_[a-zA-Z0-9]{24,}",                            // Stripe live publishable key
+    r"github_pat_[A-Za-z0-9_]{20,}",                        // GitHub fine-grained PAT
+    r"gh[pousr]_[A-Za-z0-9_]{20,}",                         // GitHub tokens
+    r"xox[bapr]-[a-zA-Z0-9-]{24,}",                         // Slack tokens
+    r"AKIA[0-9A-Z]{16}",                                    // AWS access key ID
     r"eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}", // JWT tokens
-    r"Bearer\s+[a-zA-Z0-9._-]{20,}",  // Bearer tokens
-    r"api[_-]?key[=:]\s*[a-zA-Z0-9]{16,}",  // API keys in key=value format
-    r"token[=:]\s*[a-zA-Z0-9]{16,}",   // Tokens in key=value format
-    r"secret[=:]\s*[a-zA-Z0-9]{16,}",  // Secrets in key=value format
-    r"password[=:]\s*\S+",             // Passwords
-    r"-----BEGIN (RSA |EC |)PRIVATE KEY-----",  // Private keys (start)
+    r"(?i)(?:Bearer|Basic)\s+[A-Za-z0-9._~+/-]{12,}=*",     // HTTP Auth headers
+    r"(?i)(?:key|api_?key|bridge_?token|resumption_?handle|token|secret|password)[=:]\s*\S{6,}",
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
 ];
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -108,9 +109,11 @@ impl AuditRecord {
 // ═══════════════════════════════════════════════════════════════════════
 
 pub struct Auditor {
-    log_file: PathBuf,
+    log_file: Option<PathBuf>,
     start_time: std::time::Instant,
     redaction_regexes: Vec<Regex>,
+    /// In-memory redacted events returned structurally in stdout responses.
+    records: Vec<Value>,
     /// Number of audit entries written (for diagnostics)
     entry_count: u64,
     /// Number of write failures (silent counter, never eprintln!)
@@ -118,9 +121,10 @@ pub struct Auditor {
 }
 
 impl Auditor {
-    /// Create a new auditor that writes audit logs to the workspace.
-    pub fn new(workspace_root: &str) -> Self {
-        let log_file = Path::new(workspace_root).join("sandbox_audit.jsonl");
+    /// Create a new auditor that writes audit logs only to an explicit directory.
+    /// Avoids dropping `sandbox_audit.jsonl` inside user workspaces when `None`.
+    pub fn new_with_dir(log_dir: Option<&str>) -> Self {
+        let log_file = log_dir.map(|d| Path::new(d).join("sandbox_audit.jsonl"));
 
         // Compile all redaction patterns
         let redaction_regexes: Vec<Regex> = SECRET_PATTERNS
@@ -132,14 +136,25 @@ impl Auditor {
             log_file,
             start_time: std::time::Instant::now(),
             redaction_regexes,
+            records: Vec::new(),
             entry_count: 0,
             write_failures: 0,
         }
     }
 
-    /// Get the path to the audit log file.
-    pub fn log_path(&self) -> &Path {
-        &self.log_file
+    /// Create a new auditor that writes audit logs to the given directory.
+    pub fn new(workspace_root: &str) -> Self {
+        Self::new_with_dir(Some(workspace_root))
+    }
+
+    /// Get the path to the audit log file if file persistence is enabled.
+    pub fn log_path(&self) -> Option<&Path> {
+        self.log_file.as_deref()
+    }
+
+    /// Snapshot all redacted events recorded during this invocation.
+    pub fn events(&self) -> &[Value] {
+        &self.records
     }
 
     /// Get the total number of audit entries written.
@@ -319,6 +334,9 @@ impl Auditor {
             "details": details,
         });
 
+        if self.records.len() < 128 {
+            self.records.push(record.clone());
+        }
         if let Err(e) = self.write_entry(&record) {
             self.write_failures += 1;
             eprintln!("[audit] failed to write audit entry: {}", e);
@@ -327,12 +345,18 @@ impl Auditor {
         }
     }
 
-    /// Write a JSON entry to the audit log file.
+    /// Write a JSON entry to the audit log file if persistence is enabled.
     fn write_entry(&self, entry: &Value) -> Result<(), std::io::Error> {
+        let Some(ref log_file) = self.log_file else {
+            return Ok(());
+        };
+        if let Some(parent) = log_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
         let file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&self.log_file)?;
+            .open(log_file)?;
 
         let mut writer = std::io::BufWriter::new(file);
         let line = serde_json::to_string(entry)?;

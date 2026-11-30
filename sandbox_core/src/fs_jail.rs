@@ -1,39 +1,44 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Monotonic counter used to make atomic-write temp filenames unique.
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_READ_FILE_BYTES: u64 = 16 * 1024 * 1024;
 use crate::{Request, RunResult};
 use serde_json::json;
 
-/// Cross-platform unique file identifier.
-///
-/// On Unix: (st_dev, st_ino) from `MetadataExt` (stable).
-/// On Windows: (volume_serial_number, file_index_combined) from
-/// `GetFileInformationByHandle` via raw FFI.
-///
-/// This pair uniquely identifies a file across the entire system.
-/// Hard links share the same (device, inode) pair, while symlinks
-/// do not (each symlink is its own inode).
+/// Cross-platform unique file identifier and hard-link count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct FileId(u64, u64);
 
-/// Get the unique file identifier for a path on Unix.
-#[cfg(unix)]
-fn get_file_id(path: &Path) -> Result<FileId, String> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = fs::metadata(path)
-        .map_err(|e| format!("Failed to get metadata for '{}': {}", path.display(), e))?;
-    Ok(FileId(meta.dev(), meta.ino()))
+#[derive(Debug, Clone, Copy)]
+struct FileIdentity {
+    id: FileId,
+    nlink: u64,
+    is_reparse: bool,
 }
 
-/// Get the unique file identifier for a path on Windows.
-/// Uses raw FFI to `GetFileInformationByHandle` from `kernel32.dll`.
+#[cfg(unix)]
+fn get_file_identity(path: &Path) -> Result<FileIdentity, String> {
+    use std::os::unix::fs::MetadataExt;
+    let lmeta = fs::symlink_metadata(path)
+        .map_err(|e| format!("Failed to inspect '{}': {}", path.display(), e))?;
+    if lmeta.file_type().is_symlink() {
+        return Err(format!("Refusing symlink leaf '{}'", path.display()));
+    }
+    Ok(FileIdentity {
+        id: FileId(lmeta.dev(), lmeta.ino()),
+        nlink: lmeta.nlink(),
+        is_reparse: false,
+    })
+}
+
 #[cfg(windows)]
-fn get_file_id(path: &Path) -> Result<FileId, String> {
+fn get_file_identity(path: &Path) -> Result<FileIdentity, String> {
     use std::os::windows::ffi::OsStrExt;
     #[repr(C)]
     struct BY_HANDLE_FILE_INFORMATION {
@@ -52,6 +57,7 @@ fn get_file_id(path: &Path) -> Result<FileId, String> {
         file_index_low: u32,
     }
 
+    #[link(name = "kernel32")]
     extern "system" {
         fn GetFileInformationByHandle(
             h_file: isize,
@@ -74,11 +80,13 @@ fn get_file_id(path: &Path) -> Result<FileId, String> {
     const GENERIC_READ: u32 = 0x80000000;
     const FILE_SHARE_READ: u32 = 0x00000001;
     const FILE_SHARE_WRITE: u32 = 0x00000002;
+    const FILE_SHARE_DELETE: u32 = 0x00000004;
     const OPEN_EXISTING: u32 = 3;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x00000400;
     const INVALID_HANDLE_VALUE: isize = -1;
 
-    // Convert path to wide (UTF-16) for Windows API
     let path_str = path.as_os_str().to_str()
         .ok_or_else(|| format!("Non-UTF-8 path: {}", path.display()))?;
 
@@ -91,10 +99,10 @@ fn get_file_id(path: &Path) -> Result<FileId, String> {
         CreateFileW(
             wide.as_ptr(),
             GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null_mut(),
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
             0,
         )
     };
@@ -107,10 +115,7 @@ fn get_file_id(path: &Path) -> Result<FileId, String> {
     }
 
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    let result = unsafe {
-        GetFileInformationByHandle(handle, &mut info)
-    };
-
+    let result = unsafe { GetFileInformationByHandle(handle, &mut info) };
     unsafe { CloseHandle(handle); }
 
     if result == 0 {
@@ -120,22 +125,152 @@ fn get_file_id(path: &Path) -> Result<FileId, String> {
         ));
     }
 
-    // Combine the 64-bit file index from two 32-bit halves
     let file_index = ((info.file_index_high as u64) << 32) | (info.file_index_low as u64);
-    Ok(FileId(info.volume_serial_number as u64, file_index))
+    Ok(FileIdentity {
+        id: FileId(info.volume_serial_number as u64, file_index),
+        nlink: info.n_number_of_links as u64,
+        is_reparse: (info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0,
+    })
 }
 
-/// Name of the persisted inode whitelist file (stored in workspace root).
+fn get_file_id(path: &Path) -> Result<FileId, String> {
+    get_file_identity(path).map(|f| f.id)
+}
+
+fn is_protected_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == ".env"
+        || lower.starts_with(".env.")
+        || lower == ".npmrc"
+        || lower == ".netrc"
+        || lower == ".git-credentials"
+        || lower == "bridge-token"
+        || lower == "aelvo.db"
+        || lower.starts_with("aelvo.db-")
+        || lower == ".aelvo_inode_whitelist"
+        || lower == "sandbox_audit.jsonl"
+        || lower == "id_rsa"
+        || lower == "id_rsa.pub"
+        || lower == "id_ed25519"
+        || lower == "id_ed25519.pub"
+        || lower == "id_ecdsa"
+        || lower == "id_dsa"
+    {
+        return true;
+    }
+    for ext in [".pem", ".key", ".pfx", ".p12", ".dpapi"] {
+        if lower.ends_with(ext) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_windows_reserved_segment(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg).to_ascii_lowercase();
+    matches!(
+        stem.as_str(),
+        "con" | "prn" | "aux" | "nul"
+            | "com1" | "com2" | "com3" | "com4" | "com5" | "com6" | "com7" | "com8" | "com9"
+            | "lpt1" | "lpt2" | "lpt3" | "lpt4" | "lpt5" | "lpt6" | "lpt7" | "lpt8" | "lpt9"
+    )
+}
+
+fn validate_lexical_path(requested: &str) -> Result<(), String> {
+    if requested.trim().is_empty() {
+        return Err("Path is empty.".into());
+    }
+    if requested.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f) {
+        return Err("Path contains invalid control characters or null byte.".into());
+    }
+    let lower = requested.to_lowercase();
+    if lower.contains("%2e%2e")
+        || lower.contains("..%2f")
+        || lower.contains("..%5c")
+        || lower.contains("%252e%252e")
+        || lower.contains("..%252f")
+        || lower.contains("..%255c")
+    {
+        return Err("URL-encoded path traversal detected.".into());
+    }
+    if requested.starts_with(r"\\?\") || requested.starts_with(r"\\.\") || requested.starts_with(r"\\") {
+        return Err("UNC and Windows device paths are not permitted.".into());
+    }
+    if cfg!(windows) {
+        let bytes = requested.as_bytes();
+        let without_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            &requested[2..]
+        } else {
+            requested
+        };
+        if without_drive.contains(':') {
+            return Err("Alternate data streams are not supported.".into());
+        }
+    }
+
+    for (idx, seg) in requested.split(['/', '\\']).filter(|s| !s.is_empty()).enumerate() {
+        let bytes = seg.as_bytes();
+        if idx == 0 && bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            continue;
+        }
+        if cfg!(windows) {
+            if is_windows_reserved_segment(seg) {
+                return Err(format!("Reserved Windows device name in path: '{}'", seg));
+            }
+            if seg.ends_with(' ') || seg.ends_with('.') {
+                return Err(format!("Invalid trailing space or dot in path segment: '{}'", seg));
+            }
+        }
+        if is_protected_filename(seg) {
+            return Err(format!("Path segment '{}' is protected credential material", seg));
+        }
+    }
+    Ok(())
+}
+
+fn path_within(root: &Path, target: &Path) -> bool {
+    let strip_prefix_win = |p: &Path| -> PathBuf {
+        let s = p.to_string_lossy();
+        if cfg!(windows) && s.starts_with(r"\\?\") {
+            PathBuf::from(&s[4..])
+        } else {
+            p.to_path_buf()
+        }
+    };
+    let r = strip_prefix_win(root);
+    let t = strip_prefix_win(target);
+    if cfg!(windows) {
+        let rc: Vec<String> = r.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+        let tc: Vec<String> = t.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+        tc.len() >= rc.len() && tc[..rc.len()] == rc[..]
+    } else {
+        t.starts_with(&r)
+    }
+}
+
+fn canonical_strip_verbatims(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy().to_string();
+    if cfg!(windows) && s.starts_with(r"\\?\") && !s.starts_with(r"\\?\UNC\") {
+        PathBuf::from(&s[4..])
+    } else {
+        path
+    }
+}
+
+/// Name of the persisted inode whitelist file (stored in explicit state_dir).
 const INODE_WHITELIST_FILE: &str = ".aelvo_inode_whitelist";
 
 /// Directories that inode whitelist walk will skip (for performance).
+#[allow(dead_code)]
 const INODE_WALK_IGNORED_DIRS: &[&str] = &[
     ".git", "__pycache__", "chroma_db", "backups", "node_modules",
     ".venv", "dist", "target",
 ];
 
-/// Load the inode whitelist from the persisted file on disk.
-/// Returns `None` if the file doesn't exist or is corrupted.
+#[allow(dead_code)]
 fn load_whitelist_from_disk(workspace_root: &Path) -> Option<HashSet<FileId>> {
     let path = workspace_root.join(INODE_WHITELIST_FILE);
     if !path.exists() {
@@ -183,65 +318,95 @@ pub struct FsJail {
     workspace_root: PathBuf,
     /// Canonical path to the repo root (may be same as workspace_root).
     _repo_root: PathBuf,
+    /// Additional explicitly approved directories outside workspace_root.
+    approved_directories: Vec<PathBuf>,
     /// Set of known file (device, inode) pairs within the workspace.
-    /// Populated at init time by walking the workspace tree.
-    /// Updated after atomic writes create new files.
     inode_whitelist: Mutex<HashSet<FileId>>,
+    /// State dir for optional persistent metadata (never workspace_root by default).
+    state_dir: Option<PathBuf>,
 }
 
 impl FsJail {
-    /// Create a new filesystem jail with the given workspace and repo roots.
-    ///
-    /// Both paths are canonicalized immediately. If canonicalization fails,
-    /// the jail construction fails — we never fall back to an unverified path.
-    ///
-    /// After construction, the inode whitelist is populated by walking the
-    /// workspace tree. All existing files' (device, inode) pairs are recorded
-    /// so that hard links to outside files can be detected later.
     pub fn new(workspace_root: &str, repo_root: &str) -> Result<Self, String> {
-        let ws = Path::new(workspace_root)
-            .canonicalize()
-            .map_err(|e| format!(
-                "Failed to canonicalize workspace root '{}': {}",
-                workspace_root, e
-            ))?;
+        Self::new_with_options(workspace_root, repo_root, &[], None)
+    }
 
-        let rr = Path::new(repo_root)
-            .canonicalize()
-            .map_err(|e| format!(
-                "Failed to canonicalize repo root '{}': {}",
-                repo_root, e
-            ))?;
-
-        // Try loading the inode whitelist from disk first. If the file
-        // exists (from a previous sandbox initialization), use it.
-        // Otherwise, walk the workspace to build it and persist to disk.
-        let whitelist = match load_whitelist_from_disk(&ws) {
-            Some(loaded) => {
-                // Re-use the persisted whitelist (created at first init)
-                loaded
+    pub fn new_with_options(
+        workspace_root: &str,
+        repo_root: &str,
+        approved_directories: &[String],
+        state_dir: Option<&str>,
+    ) -> Result<Self, String> {
+        let ws = canonical_strip_verbatims(
+            Path::new(workspace_root)
+                .canonicalize()
+                .map_err(|e| format!("Failed to canonicalize workspace root '{}': {}", workspace_root, e))?,
+        );
+        let rr = canonical_strip_verbatims(
+            Path::new(repo_root)
+                .canonicalize()
+                .map_err(|e| format!("Failed to canonicalize repo root '{}': {}", repo_root, e))?,
+        );
+        let mut approved = Vec::with_capacity(approved_directories.len());
+        for dir in approved_directories {
+            if dir.trim().is_empty() {
+                continue;
             }
-            None => {
-                // First initialization: walk workspace and persist
-                let mut fresh = HashSet::new();
-                let tmp_jail = FsJail {
-                    workspace_root: ws.clone(),
-                    _repo_root: rr.clone(),
-                    inode_whitelist: Mutex::new(HashSet::new()),
-                };
-                tmp_jail.walk_and_collect_inodes(&ws, &mut fresh, 0)?;
-                save_whitelist_to_disk(&ws, &fresh)?;
-                fresh
+            if let Ok(canon) = Path::new(dir).canonicalize() {
+                approved.push(canonical_strip_verbatims(canon));
             }
-        };
+        }
 
         let jail = FsJail {
             workspace_root: ws,
             _repo_root: rr,
-            inode_whitelist: Mutex::new(whitelist),
+            approved_directories: approved,
+            inode_whitelist: Mutex::new(HashSet::new()),
+            state_dir: state_dir.map(PathBuf::from),
         };
-
         Ok(jail)
+    }
+
+    fn is_authorized_canonical(&self, path: &Path) -> bool {
+        path_within(&self.workspace_root, path)
+            || self.approved_directories.iter().any(|root| path_within(root, path))
+    }
+
+    /// Inspect existing ancestors along `unresolved` to detect symlink/junction escapes
+    /// even when the leaf does not exist yet.
+    fn check_filesystem_links(&self, unresolved: &Path) -> Result<(), String> {
+        let starts_inside_ws = path_within(&self.workspace_root, unresolved);
+        let mut cursor = unresolved.to_path_buf();
+        for _ in 0..64 {
+            if let Ok(lmeta) = fs::symlink_metadata(&cursor) {
+                if lmeta.file_type().is_symlink() {
+                    let target = canonical_strip_verbatims(
+                        cursor.canonicalize().map_err(|e| {
+                            format!("Symbolic link target cannot be verified '{}': {}", cursor.display(), e)
+                        })?,
+                    );
+                    if starts_inside_ws && !self.is_authorized_canonical(&target) {
+                        return Err(format!(
+                            "Symbolic link / junction escapes workspace boundary: '{}' -> '{}'",
+                            cursor.display(),
+                            target.display()
+                        ));
+                    }
+                }
+            }
+            if cursor == self.workspace_root {
+                break;
+            }
+            let Some(parent) = cursor.parent() else {
+                break;
+            };
+            let next = parent.to_path_buf();
+            if next == cursor {
+                break;
+            }
+            cursor = next;
+        }
+        Ok(())
     }
 
     /// Return a reference to the canonical workspace root.
@@ -250,6 +415,7 @@ impl FsJail {
     }
 
     /// Recursively walk a directory and collect all file inodes.
+    #[allow(dead_code)]
     fn walk_and_collect_inodes(
         &self,
         dir: &Path,
@@ -317,131 +483,83 @@ impl FsJail {
         Ok(())
     }
 
-    /// Add a file identity to the inode whitelist.
-    ///
-    /// Called after atomic writes to register the new file's inode.
-    /// Updates both the in-memory HashSet AND the persisted file on disk.
     pub fn add_file_to_whitelist(&self, path: &Path) {
         if let Ok(fid) = get_file_id(path) {
             if let Ok(mut whitelist) = self.inode_whitelist.lock() {
                 whitelist.insert(fid);
-                // Persist to disk so subsequent sandbox invocations see it
-                let _ = save_whitelist_to_disk(&self.workspace_root, &whitelist);
+                if let Some(ref state_dir) = self.state_dir {
+                    let _ = save_whitelist_to_disk(state_dir, &whitelist);
+                }
             }
         }
     }
 
-    /// Resolve a user-supplied path SAFELY and verify it is within the jail.
-    ///
-    /// Security checks performed:
-    /// 1. Reject null bytes and empty paths
-    /// 2. Resolve all symlinks to their real targets
-    /// 3. Normalize path components (handle `..`, `.`)
-    /// 4. Verify the final canonical path is a strict descendant of workspace_root
-    /// 5. **Inode-level check**: if the resolved path exists as a file, verify
-    ///    its (device, inode) pair is in the workspace whitelist. This detects
-    ///    hard links that point outside the workspace (same inode, different
-    ///    directory entry, not caught by path-based checks).
-    ///
-    /// Returns the fully canonicalized path on success, or an error describing
-    /// the security violation.
+    /// Resolve a user-supplied path SAFELY and verify it is within authorized roots.
     pub fn resolve_and_verify(&self, requested_path: &str) -> Result<PathBuf, String> {
-        // ── Pre-checks ──────────────────────────────────────────────
-        if requested_path.is_empty() {
-            return Err("Path is empty.".into());
-        }
+        validate_lexical_path(requested_path)?;
 
-        // Null byte injection prevention
-        if requested_path.contains('\0') {
-            return Err("Path contains null byte (injection attempt).".into());
-        }
-
-        // URL-encoded path traversal detection
-        let lower = requested_path.to_lowercase();
-        if lower.contains("%2e%2e") || lower.contains("..%2f") || lower.contains("..%5c")
-            || lower.contains("%252e%252e") || lower.contains("..%252f")
-            || lower.contains("..%255c") {
-            return Err("URL-encoded path traversal detected.".into());
-        }
-
-        // ── Build an absolute candidate path ────────────────────────
         let path = Path::new(requested_path);
         let candidate = if path.is_absolute() {
-            // Strip Windows extended-length prefix \\?\\ if present
-            let path_str = path.to_string_lossy();
-            if cfg!(windows) && path_str.starts_with("\\\\?\\") {
-                PathBuf::from(&path_str[4..])
-            } else {
-                path.to_path_buf()
-            }
+            path.to_path_buf()
         } else {
             self.workspace_root.join(path)
         };
 
-        // ── Symlink-aware resolution ────────────────────────────────
-        // Use canonicalize() which resolves all symlinks and normalizes
-        // path components (.., .). This is the security-critical step.
-        // For non-existent paths (e.g., writing a new file), we resolve
-        // the nearest existing ancestor and append the remaining components.
-        let resolved = match candidate.canonicalize() {
+        self.check_filesystem_links(&candidate)?;
+
+        let resolved = canonical_strip_verbatims(match candidate.canonicalize() {
             Ok(p) => p,
             Err(_) => {
-                // Path doesn't exist yet — resolve nearest ancestor
-                // Walk up from the candidate until we find an existing path,
-                // collecting non-existent components to reconstruct later.
                 let mut current = candidate.as_path();
                 let mut tail: Vec<String> = Vec::new();
-
-                let path_or_err: Result<PathBuf, String> = loop {
+                loop {
                     match current.canonicalize() {
                         Ok(base) => {
-                            // Reconstruct the full path from base + tail
-                            let mut full = base.to_path_buf();
+                            let mut full = canonical_strip_verbatims(base);
                             for name in tail.iter().rev() {
                                 full.push(name);
                             }
-                            break Ok(full);
+                            break full;
                         }
-                        Err(_) => {
-                            // Walk up: pop the last component
-                            match current.parent() {
-                                Some(parent) => {
-                                    if let Some(name) = current.file_name() {
-                                        let name_str = name.to_string_lossy().to_string();
-                                        // Reject '..' components in non-existent path segments
-                                        // to prevent traversal via Path::starts_with bypass
-                                        if name_str == ".." {
-                                            break Err(format!(
-                                                "Path traversal detected: '..' component in non-existent path segment '{}'",
-                                                requested_path
-                                            ));
-                                        }
-                                        tail.push(name_str);
+                        Err(_) => match current.parent() {
+                            Some(parent) => {
+                                if let Some(name) = current.file_name() {
+                                    let name_str = name.to_string_lossy().to_string();
+                                    if name_str == ".." {
+                                        return Err(format!(
+                                            "Path traversal detected: '..' component in non-existent path segment '{}'",
+                                            requested_path
+                                        ));
                                     }
-                                    current = parent;
+                                    tail.push(name_str);
                                 }
-                                None => {
-                                    break Err(format!(
-                                        "Failed to resolve path '{}': no existing ancestor found",
-                                        requested_path
-                                    ));
-                                }
+                                current = parent;
                             }
-                        }
+                            None => {
+                                return Err(format!(
+                                    "Failed to resolve path '{}': no existing ancestor found",
+                                    requested_path
+                                ));
+                            }
+                        },
                     }
-                };
-
-                match path_or_err {
-                    Ok(path) => path,
-                    Err(e) => return Err(e),
                 }
             }
-        };
+        });
 
-        // ── Boundary enforcement ────────────────────────────────────
-        // The resolved path MUST be a strict descendant of workspace_root.
-        // We use canonical path comparison to prevent symlink escapes.
-        if !resolved.starts_with(&self.workspace_root) {
+        for comp in resolved.components() {
+            if let Component::Normal(seg) = comp {
+                let s = seg.to_string_lossy();
+                if is_protected_filename(&s) {
+                    return Err(format!("Path holds protected credentials: '{}'", s));
+                }
+                if cfg!(windows) && is_windows_reserved_segment(&s) {
+                    return Err(format!("Reserved Windows device name: '{}'", s));
+                }
+            }
+        }
+
+        if !self.is_authorized_canonical(&resolved) {
             return Err(format!(
                 "Jail boundary traversal blocked: path '{}' resolves to '{}' which is outside workspace '{}'",
                 requested_path,
@@ -450,28 +568,16 @@ impl FsJail {
             ));
         }
 
-        // ── Inode-level check for hard link detection ───────────────
-        // Path-based checks can be bypassed by hard links (same inode,
-        // different directory entry, not resolved by canonicalize()).
-        // If the file exists and is a regular file, verify its
-        // unique file identity is in the workspace whitelist.
-        if resolved.exists() && resolved.is_file() {
-            let fid = get_file_id(&resolved)
-                .map_err(|e| format!(
-                    "Failed to get file identity for '{}': {}",
-                    resolved.display(), e
-                ))?;
-
-            let whitelist = self.inode_whitelist.lock()
-                .map_err(|e| format!("Inode whitelist lock poisoned: {}", e))?;
-
-            if !whitelist.contains(&fid) {
+        if resolved.exists() {
+            let ident = get_file_identity(&resolved)?;
+            if ident.is_reparse {
+                return Err(format!("Symbolic links/reparse points cannot be accessed directly: '{}'", requested_path));
+            }
+            if resolved.is_file() && ident.nlink > 1 {
                 return Err(format!(
-                    concat!(
-                        "Hard link attack blocked: '{}' is not a known workspace file. ",
-                        "This file appears to be a hard link to a file outside the sandbox boundary."
-                    ),
-                    requested_path
+                    "Hard link attack blocked: '{}' has {} links (hard-linked files are rejected by sandbox)",
+                    requested_path,
+                    ident.nlink
                 ));
             }
         }
@@ -479,14 +585,141 @@ impl FsJail {
         Ok(resolved)
     }
 
-    /// Check if a path is a file within the jail.
+    /// Open a regular file for reading using OS-level no-follow / reparse-point guards
+    /// and verify the opened handle's identity and canonical path before any read.
+    pub fn open_verified_read(&self, path: &Path) -> Result<File, String> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use std::os::windows::io::{FromRawHandle, RawHandle};
+            #[repr(C)]
+            struct BY_HANDLE_FILE_INFORMATION {
+                file_attributes: u32,
+                creation_time_low: u32,
+                creation_time_high: u32,
+                last_access_time_low: u32,
+                last_access_time_high: u32,
+                last_write_time_low: u32,
+                last_write_time_high: u32,
+                volume_serial_number: u32,
+                file_size_high: u32,
+                file_size_low: u32,
+                n_number_of_links: u32,
+                file_index_high: u32,
+                file_index_low: u32,
+            }
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CreateFileW(
+                    lp_file_name: *const u16,
+                    dw_desired_access: u32,
+                    dw_share_mode: u32,
+                    lp_security_attributes: *mut std::ffi::c_void,
+                    dw_creation_disposition: u32,
+                    dw_flags_and_attributes: u32,
+                    h_template_file: isize,
+                ) -> isize;
+                fn GetFileInformationByHandle(
+                    h_file: isize,
+                    lp_file_information: *mut BY_HANDLE_FILE_INFORMATION,
+                ) -> i32;
+                fn GetFinalPathNameByHandleW(
+                    h_file: isize,
+                    lpsz_file_path: *mut u16,
+                    cch_file_path: u32,
+                    dw_flags: u32,
+                ) -> u32;
+                fn CloseHandle(h_object: isize) -> i32;
+            }
+            const GENERIC_READ: u32 = 0x80000000;
+            const FILE_SHARE_READ: u32 = 0x00000001;
+            const OPEN_EXISTING: u32 = 3;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+            const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x00000010;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x00000400;
+            const INVALID_HANDLE_VALUE: isize = -1;
+
+            let path_str = path.to_str().ok_or_else(|| "Non-UTF-8 path".to_string())?;
+            let wide: Vec<u16> = std::ffi::OsStr::new(path_str).encode_wide().chain(Some(0)).collect();
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OPEN_REPARSE_POINT,
+                    0,
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(format!("Failed to open file safely: {}", path.display()));
+            }
+            let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+                unsafe { CloseHandle(handle); }
+                return Err("Failed to inspect open file handle".into());
+            }
+            if (info.file_attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 {
+                unsafe { CloseHandle(handle); }
+                return Err("Handle validation failed: target is a directory or reparse point".into());
+            }
+            if info.n_number_of_links > 1 {
+                unsafe { CloseHandle(handle); }
+                return Err("Handle validation failed: hard-linked files are rejected".into());
+            }
+            let mut buf = vec![0u16; 1024];
+            let len = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
+            if len == 0 || len as usize >= buf.len() {
+                unsafe { CloseHandle(handle); }
+                return Err("Failed to query final canonical handle path".into());
+            }
+            let final_str = String::from_utf16_lossy(&buf[..len as usize]);
+            if final_str.starts_with(r"\\?\UNC\") {
+                unsafe { CloseHandle(handle); }
+                return Err("Handle final path resolved to UNC share (rejected)".into());
+            }
+            let final_path = canonical_strip_verbatims(PathBuf::from(final_str));
+            if let Some(name) = final_path.file_name().and_then(|n| n.to_str()) {
+                if is_protected_filename(name) {
+                    unsafe { CloseHandle(handle); }
+                    return Err(format!("Handle final path '{}' is protected credential material", final_path.display()));
+                }
+            }
+            if !self.is_authorized_canonical(&final_path) {
+                unsafe { CloseHandle(handle); }
+                return Err(format!("Handle final path '{}' escapes authorized workspace", final_path.display()));
+            }
+            Ok(unsafe { File::from_raw_handle(handle as RawHandle) })
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+                .map_err(|e| format!("Failed to open file safely '{}': {}", path.display(), e))?;
+            let meta = file.metadata().map_err(|e| format!("fstat failed: {}", e))?;
+            if !meta.is_file() {
+                return Err("Opened descriptor is not a regular file".into());
+            }
+            if meta.nlink() > 1 {
+                return Err("Opened file has multiple hard links (rejected)".into());
+            }
+            Ok(file)
+        }
+    }
+
+    /// Check if a path is a file within authorized roots.
     pub fn is_file(&self, path: &Path) -> bool {
-        path.starts_with(&self.workspace_root) && path.is_file()
+        self.is_authorized_canonical(path) && path.is_file()
     }
 
     /// Check if the given resolved path is the workspace root itself.
     pub fn is_root(&self, path: &Path) -> bool {
-        path == &self.workspace_root
+        path_within(path, &self.workspace_root) && path_within(&self.workspace_root, path)
     }
 }
 
@@ -511,23 +744,37 @@ pub fn extract_path<'a>(req: &'a Request, jail: &FsJail) -> Result<(PathBuf, &'a
 
 pub fn read_file(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
     let (safe_path, _original) = extract_path(req, jail)?;
-
     if !safe_path.is_file() {
         return Err(format!("Not a file or does not exist: {}", safe_path.display()));
     }
 
-    // Note: resolve_and_verify() already canonicalizes the path via
-    // std::fs::canonicalize(), which resolves all symlinks. The returned
-    // path is guaranteed to be within the jail boundary.
-    let content = fs::read_to_string(&safe_path)
+    let file = jail.open_verified_read(&safe_path)?;
+    let max_bytes = req
+        .limits
+        .as_ref()
+        .and_then(|l| l.max_output_bytes)
+        .map(|b| (b as u64).min(MAX_READ_FILE_BYTES))
+        .unwrap_or(MAX_READ_FILE_BYTES);
+
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
         .map_err(|e| format!("Failed to read file '{}': {}", safe_path.display(), e))?;
+    let truncated = (buf.len() as u64) > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes as usize);
+    }
+    let content = String::from_utf8(buf)
+        .map_err(|e| format!("File '{}' is not valid UTF-8: {}", safe_path.display(), e))?;
 
     Ok(RunResult {
-        data: Some(json!({"content": content})),
-        logs: format!("Read file: {:?}", safe_path),
+        data: Some(json!({"content": content, "truncated": truncated})),
+        logs: format!("Read file (handle-verified): {:?}", safe_path),
         audit: Some(json!({
             "resolved_path": safe_path.to_string_lossy(),
             "size_bytes": content.len(),
+            "truncated": truncated,
+            "handle_verified": true,
         })),
     })
 }
@@ -548,15 +795,23 @@ pub fn read_range(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
         return Err(format!("Not a file or does not exist: {}", safe_path.display()));
     }
 
-    let content = fs::read_to_string(&safe_path)
+    let file = jail.open_verified_read(&safe_path)?;
+    let mut buf = Vec::new();
+    file.take(MAX_READ_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
         .map_err(|e| format!("Failed to read file '{}': {}", safe_path.display(), e))?;
+    if (buf.len() as u64) > MAX_READ_FILE_BYTES {
+        buf.truncate(MAX_READ_FILE_BYTES as usize);
+    }
+    let content = String::from_utf8(buf)
+        .map_err(|e| format!("File '{}' is not valid UTF-8: {}", safe_path.display(), e))?;
 
     let lines: Vec<&str> = content.lines().collect();
     if lines.is_empty() {
         return Ok(RunResult {
             data: Some(json!({"content": ""})),
             logs: format!("Read file range (empty file): {:?}", safe_path),
-            audit: Some(json!({"resolved_path": safe_path.to_string_lossy()})),
+            audit: Some(json!({"resolved_path": safe_path.to_string_lossy(), "handle_verified": true})),
         });
     }
 
@@ -579,8 +834,60 @@ pub fn read_range(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
             "resolved_path": safe_path.to_string_lossy(),
             "start_line": start_idx + 1,
             "end_line": end_idx,
+            "handle_verified": true,
         })),
     })
+}
+
+fn write_atomic_verified(jail: &FsJail, safe_path: &Path, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    let parent = safe_path.parent().ok_or_else(|| "Target has no parent directory".to_string())?;
+    if !parent.exists() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create parent directories for '{}': {}", safe_path.display(), e))?;
+    }
+    // Re-verify parent & existing destination before committing.
+    let canon_parent = canonical_strip_verbatims(
+        parent.canonicalize().map_err(|e| format!("Parent verification failed: {}", e))?,
+    );
+    if !jail.is_authorized_canonical(&canon_parent) {
+        return Err("Parent directory escaped workspace before atomic write".into());
+    }
+    if let Ok(lmeta) = fs::symlink_metadata(safe_path) {
+        if lmeta.file_type().is_symlink() {
+            return Err("Refusing to overwrite symbolic link target".into());
+        }
+    }
+
+    let file_name = safe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Invalid filename".to_string())?;
+    let temp_name = format!(
+        ".aelvo_tmp_{}_{}_{}",
+        file_name,
+        std::process::id(),
+        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let temp_path = canon_parent.join(temp_name);
+    {
+        let mut temp_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(|e| format!("Failed to create temp file: {}", e))?;
+        if let Err(e) = temp_file.write_all(content.as_bytes()) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(format!("Failed writing temp file: {}", e));
+        }
+        let _ = temp_file.sync_all();
+    }
+    if let Err(e) = fs::rename(&temp_path, safe_path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!("Failed to finalize write to '{}': {}", safe_path.display(), e));
+    }
+    jail.add_file_to_whitelist(safe_path);
+    Ok(())
 }
 
 pub fn write_file(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
@@ -588,46 +895,28 @@ pub fn write_file(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
         return Err("Write mode is disabled by the caller.".to_string());
     }
 
-    let (safe_path, _original) = extract_path(req, jail)?;
+    let (safe_path, original) = extract_path(req, jail)?;
     let content = req.params
         .get("content")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-
-    // Create parent directories if they don't exist
-    if let Some(parent) = safe_path.parent() {
-        if !parent.exists() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create parent directories for '{}': {}", safe_path.display(), e))?;
-        }
+    let overwrite = req.params
+        .get("overwrite")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    if !overwrite && safe_path.exists() {
+        return Err(format!("File already exists and overwrite=false: '{}'", original));
     }
 
-    // Atomic write: write to a temp file first, then rename
-    let temp_ext = format!(
-        ".aelvo_tmp_{}_{}",
-        std::process::id(),
-        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    let temp_path = safe_path.with_extension(
-        format!("{}{}", safe_path.extension().unwrap_or_default().to_string_lossy(), temp_ext)
-    );
-
-    fs::write(&temp_path, content)
-        .map_err(|e| format!("Failed to write file '{}': {}", safe_path.display(), e))?;
-
-    fs::rename(&temp_path, &safe_path)
-        .map_err(|e| format!("Failed to finalize write to '{}': {}", safe_path.display(), e))?;
-
-    // Register the NEW inode in the whitelist (atomic write replaces the
-    // directory entry with a new inode via fs::rename)
-    jail.add_file_to_whitelist(&safe_path);
+    write_atomic_verified(jail, &safe_path, content)?;
 
     Ok(RunResult {
-        data: Some(json!({"path": safe_path.to_string_lossy()})),
-        logs: format!("Wrote file: {:?}", safe_path),
+        data: Some(json!({"path": safe_path.to_string_lossy(), "bytes": content.len()})),
+        logs: format!("Wrote file atomically: {:?}", safe_path),
         audit: Some(json!({
             "resolved_path": safe_path.to_string_lossy(),
             "size_bytes": content.len(),
+            "atomic": true,
         })),
     })
 }
@@ -657,8 +946,16 @@ pub fn edit_file_block(req: &Request, jail: &FsJail) -> Result<RunResult, String
         return Err(format!("Not a file or does not exist: {}", safe_path.display()));
     }
 
-    let content = fs::read_to_string(&safe_path)
+    let file = jail.open_verified_read(&safe_path)?;
+    let mut buf = Vec::new();
+    file.take(MAX_READ_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
         .map_err(|e| format!("Failed to read file '{}': {}", safe_path.display(), e))?;
+    if (buf.len() as u64) > MAX_READ_FILE_BYTES {
+        return Err("File exceeds maximum editable size".into());
+    }
+    let content = String::from_utf8(buf)
+        .map_err(|e| format!("File '{}' is not valid UTF-8: {}", safe_path.display(), e))?;
 
     if !content.contains(target) {
         return Err(format!(
@@ -668,16 +965,15 @@ pub fn edit_file_block(req: &Request, jail: &FsJail) -> Result<RunResult, String
     }
 
     let new_content = content.replace(target, replacement);
-
-    fs::write(&safe_path, new_content)
-        .map_err(|e| format!("Failed to write file '{}': {}", safe_path.display(), e))?;
+    write_atomic_verified(jail, &safe_path, &new_content)?;
 
     Ok(RunResult {
         data: Some(json!({"path": safe_path.to_string_lossy()})),
-        logs: format!("Replaced content in file: {:?}", safe_path),
+        logs: format!("Replaced content atomically in file: {:?}", safe_path),
         audit: Some(json!({
             "resolved_path": safe_path.to_string_lossy(),
             "replacement_made": true,
+            "atomic": true,
         })),
     })
 }
@@ -693,13 +989,25 @@ pub fn delete_file(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
         return Err("Cannot delete the workspace root directory.".into());
     }
 
-    if !safe_path.exists() {
-        return Err(format!("File does not exist: {}", safe_path.display()));
+    let lmeta = fs::symlink_metadata(&safe_path)
+        .map_err(|e| format!("File does not exist or cannot inspect '{}': {}", safe_path.display(), e))?;
+    if lmeta.file_type().is_symlink() {
+        return Err("Refusing to delete symbolic link or junction target".into());
     }
 
+    let recursive = req.params
+        .get("recursive")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
     if safe_path.is_dir() {
-        fs::remove_dir_all(&safe_path)
-            .map_err(|e| format!("Failed to delete directory '{}': {}", safe_path.display(), e))?;
+        if !recursive {
+            fs::remove_dir(&safe_path)
+                .map_err(|e| format!("Failed to remove directory '{}': {}", safe_path.display(), e))?;
+        } else {
+            fs::remove_dir_all(&safe_path)
+                .map_err(|e| format!("Failed to delete directory '{}': {}", safe_path.display(), e))?;
+        }
     } else {
         fs::remove_file(&safe_path)
             .map_err(|e| format!("Failed to delete file '{}': {}", safe_path.display(), e))?;
@@ -1336,5 +1644,77 @@ mod tests {
             .resolve_and_verify("file%2ename.txt")
             .expect("lone encoded dot must not trigger the gate");
         assert!(odd.starts_with(jail.workspace_root()));
+    }
+
+    #[test]
+    fn hard_link_and_protected_names_are_blocked() {
+        let tj = make_jail();
+        let jail = &tj.jail;
+
+        let target = jail.workspace_root().join("orig.txt");
+        let link = jail.workspace_root().join("hardlink.txt");
+        fs::write(&target, "orig").expect("write orig");
+        fs::hard_link(&target, &link).expect("create hardlink");
+
+        let err = jail.resolve_and_verify("hardlink.txt").unwrap_err();
+        assert!(err.contains("Hard link"), "expected hard link error, got: {err}");
+
+        for protected in [".env", ".env.local", "bridge-token", "aelvo.db", "id_rsa", "secret.pem", ".npmrc"] {
+            let p_err = jail.resolve_and_verify(protected).unwrap_err();
+            assert!(p_err.contains("protected") || p_err.contains("Protected"), "expected protected denial for {protected}, got: {p_err}");
+        }
+    }
+
+    #[test]
+    fn handle_verified_read_and_atomic_write_work() {
+        let tj = make_jail();
+        let jail = &tj.jail;
+        let ws_str = jail.workspace_root().to_string_lossy().to_string();
+
+        let write_req = Request {
+            protocol_version: 1,
+            request_id: "r_w".into(),
+            execution_id: "e_w".into(),
+            action: "write_atomic".into(),
+            workspace_root: ws_str.clone(),
+            repo_root: ws_str.clone(),
+            approved_directories: Vec::new(),
+            state_dir: None,
+            write_mode: true,
+            deadline_ms: None,
+            limits: None,
+            allowed_executables: None,
+            params: json!({ "path": "sub/hello.txt", "content": "line1\nline2", "overwrite": true }),
+        };
+        write_file(&write_req, jail).expect("atomic write should succeed");
+
+        let read_req = Request {
+            protocol_version: 1,
+            request_id: "r_r".into(),
+            execution_id: "e_r".into(),
+            action: "read_file".into(),
+            workspace_root: ws_str,
+            repo_root: String::new(),
+            approved_directories: Vec::new(),
+            state_dir: None,
+            write_mode: false,
+            deadline_ms: None,
+            limits: None,
+            allowed_executables: None,
+            params: json!({ "path": "sub/hello.txt" }),
+        };
+        let out = read_file(&read_req, jail).expect("handle-verified read should succeed");
+        assert_eq!(out.data.unwrap()["content"], "line1\nline2");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ads_and_reserved_names_are_blocked() {
+        let tj = make_jail();
+        let jail = &tj.jail;
+        for bad in ["notes.txt:stream", r"C:\temp\file.txt:hidden", "CON", "nul.txt", "sub/lpt1.log", "bad.", "bad ", r"\\server\share\a.txt", r"\\?\C:\foo.txt"] {
+            let res = jail.resolve_and_verify(bad);
+            assert!(res.is_err(), "expected Windows lexical denial for {bad}");
+        }
     }
 }
