@@ -120,6 +120,7 @@ export class ManagedRealtimeSession implements RealtimeSessionBoundary {
   private reconnectAttempts = 0;
   private recoveryStartedAt = 0;
   private recovering = false;
+  private awaitingReconnectSetup = false;
   private pumpRunning = false;
   private closed = false;
   private closing = false;
@@ -699,12 +700,13 @@ export class ManagedRealtimeSession implements RealtimeSessionBoundary {
   }
 
   private handleConnectionFailure(rawError: unknown): void {
-    if (this.expectedClose || this.closing || this.closed || this.recovering) return;
+    if (this.expectedClose || this.closing || this.closed) return;
+    if (this.recovering && !this.awaitingReconnectSetup) return;
     const classified = this.driver.classifyError(rawError);
     this.teardownCurrentConnection(classified);
 
-    if (!this.setupComplete && this.connGeneration <= 1) {
-      // Initial start() awaits setupDeferred; let start() reject cleanly
+    if (this.awaitingReconnectSetup || (!this.setupComplete && this.connGeneration <= 1)) {
+      // Initial start() or executeReconnect() awaits setupDeferred; let it handle the rejection cleanly
       return;
     }
 
@@ -757,8 +759,13 @@ export class ManagedRealtimeSession implements RealtimeSessionBoundary {
       if (this.connection !== undefined) {
         this.teardownCurrentConnection(new CancellationError("Replaced by reconnect"));
       }
-      await this.connectOnce(true);
-      await this.setupDeferred.promise;
+      this.awaitingReconnectSetup = true;
+      try {
+        await this.connectOnce(true);
+        await this.setupDeferred.promise;
+      } finally {
+        this.awaitingReconnectSetup = false;
+      }
       if (this.closed || this.closing) return;
       this.recovering = false;
       this.emitEvent({

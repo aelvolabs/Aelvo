@@ -4,8 +4,8 @@ import { encodeLiveAudio, decodeLiveAudio } from "../../../src/intelligence/prov
 import {
   decodePcmBase64,
   encodePcmBase64,
-  normalizeGeminiLiveServerMessage,
 } from "../src/index.js";
+import { normalizeGeminiLiveServerMessage } from "../src/providers/google/index.js";
 
 describe("Differential parity: @aelvo/sdk Gemini Live vs AELVO Google Live protocol", () => {
   it("matches audio PCM base64 encoding/decoding and multi-field server message normalization", () => {
