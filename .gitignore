@@ -51,14 +51,23 @@ wheels/
 .installed.cfg
 *.egg
 
-# 4. OS / IDE Artifacts
+# 4. OS / IDE / Tooling Artifacts
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
 *.log
 *.tmp
+*.tsbuildinfo
+*.tgz
+coverage/
 web/node_modules/
+.venv/
+.freebuff/
+audit_artifacts/
+
+# Rust build artifacts
+sandbox_core/target/
 
 # SQLite sidecars (may contain credential data)
 *.db-shm
