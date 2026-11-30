@@ -36,6 +36,11 @@ export function createUnknownCapabilities(
     videoInput: unknown,
     realtimeSessions: unknown,
     sessionResumption: unknown,
+    inputTranscription: unknown,
+    outputTranscription: unknown,
+    activityDetection: unknown,
+    interruption: unknown,
+    contextCompression: unknown,
     localInference: unknown,
     limits,
   };
@@ -62,6 +67,11 @@ export function createCapabilities(
     videoInput: overrides.videoInput ?? fallback,
     realtimeSessions: overrides.realtimeSessions ?? fallback,
     sessionResumption: overrides.sessionResumption ?? fallback,
+    inputTranscription: overrides.inputTranscription ?? fallback,
+    outputTranscription: overrides.outputTranscription ?? fallback,
+    activityDetection: overrides.activityDetection ?? fallback,
+    interruption: overrides.interruption ?? fallback,
+    contextCompression: overrides.contextCompression ?? fallback,
     localInference: overrides.localInference ?? fallback,
     limits: overrides.limits ?? base.limits,
   };

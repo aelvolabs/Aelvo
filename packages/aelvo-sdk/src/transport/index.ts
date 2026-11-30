@@ -25,3 +25,12 @@ export type {
   RealtimeTransport,
   RealtimeTransportFrame,
 } from "./realtime.js";
+export {
+  createWebSocketTransport,
+  DEFAULT_WS_CONNECT_TIMEOUT_MS,
+  DEFAULT_WS_MAX_EVENT_QUEUE_ITEMS,
+  DEFAULT_WS_MAX_INBOUND_BYTES,
+  DEFAULT_WS_MAX_SEND_QUEUE_BYTES,
+  WebSocketRealtimeTransport,
+  type WebSocketTransportOptions,
+} from "./websocket.js";

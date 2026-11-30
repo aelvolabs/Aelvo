@@ -1,5 +1,6 @@
 import { capability, createCapabilities, createUnknownCapabilities } from "../../capabilities/matrix.js";
 import type { ModelMetadata, ProviderCapabilities, VerificationEvidence } from "../../contracts/capabilities.js";
+import { getGoogleLiveCapabilities, getGoogleLiveProfile } from "./live/capabilities.js";
 import { normalizeGeminiModelId, type GeminiApiModel } from "./protocol.js";
 
 export interface GeminiCatalogBaseline {
@@ -86,7 +87,10 @@ export function getGoogleCapabilities(
         parallelFunctionCalling: capability("supported", "documented"),
         structuredOutputs: capability("supported", "documented"),
         embeddings: capability("unsupported", "declared", "Deferred to embeddings module"),
-        realtimeSessions: capability("unsupported", "declared", "Deferred to realtime module"),
+        realtimeSessions: capability("supported", "documented"),
+        audioInput: capability("supported", "documented"),
+        audioOutput: capability("supported", "documented"),
+        sessionResumption: capability("supported", "documented"),
         localInference: capability("unsupported", "documented"),
       },
       "unknown",
@@ -95,10 +99,37 @@ export function getGoogleCapabilities(
   }
 
   const normalized = normalizeGeminiModelId(discovered?.name ?? modelId ?? "");
+  const methods = discovered?.supportedGenerationMethods;
+  if (
+    getGoogleLiveProfile(normalized) !== undefined ||
+    methods?.includes("bidiGenerateContent") === true
+  ) {
+    const liveCaps = getGoogleLiveCapabilities(normalized);
+    if (discovered !== undefined) {
+      return {
+        ...liveCaps,
+        realtimeSessions: capability("supported", "discovered"),
+        ...(discovered.thinking === true ? { reasoning: capability("supported", "discovered") } : {}),
+        limits: {
+          ...(discovered.inputTokenLimit !== undefined
+            ? { maxInputTokens: discovered.inputTokenLimit }
+            : liveCaps.limits.maxInputTokens !== undefined
+              ? { maxInputTokens: liveCaps.limits.maxInputTokens }
+              : {}),
+          ...(discovered.outputTokenLimit !== undefined
+            ? { maxOutputTokens: discovered.outputTokenLimit }
+            : liveCaps.limits.maxOutputTokens !== undefined
+              ? { maxOutputTokens: liveCaps.limits.maxOutputTokens }
+              : {}),
+        },
+      };
+    }
+    return liveCaps;
+  }
+
   const baseline = KNOWN_BASELINES.get(normalized);
 
   const evidence: VerificationEvidence = discovered !== undefined ? "discovered" : baseline !== undefined ? "documented" : "declared";
-  const methods = discovered?.supportedGenerationMethods;
   const supportsGenerate = methods === undefined ? (baseline?.modelId === "gemini-embedding-001" ? false : undefined) : methods.includes("generateContent");
   const supportsStream = methods === undefined ? supportsGenerate : methods.includes("streamGenerateContent") || methods.includes("generateContent");
 

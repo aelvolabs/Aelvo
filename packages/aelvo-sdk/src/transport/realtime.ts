@@ -6,8 +6,12 @@ export interface RealtimeConnectOptions {
   readonly url: URL;
   readonly headers?: Readonly<Record<string, string>>;
   readonly protocols?: readonly string[];
+  readonly connectTimeoutMs?: number;
   readonly maxInboundMessageBytes?: number;
   readonly maxSendQueueBytes?: number;
+  readonly maxSendQueueItems?: number;
+  readonly maxEventQueueItems?: number;
+  readonly extraSecrets?: readonly string[];
   readonly signal?: AbortSignal;
 }
 

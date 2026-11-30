@@ -23,6 +23,7 @@ export {
   type NormalizedGroundingSource,
   type NormalizedGroundingSupport,
 } from "./grounding.js";
+export * from "./live/index.js";
 export { GEMINI_MAX_INLINE_BYTES, translateMessagesToGemini } from "./messages.js";
 export {
   GEMINI_DEFAULT_BASE_URL,

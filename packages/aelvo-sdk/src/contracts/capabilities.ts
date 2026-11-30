@@ -38,6 +38,11 @@ export interface ProviderCapabilities {
   readonly videoInput: CapabilityDescriptor;
   readonly realtimeSessions: CapabilityDescriptor;
   readonly sessionResumption: CapabilityDescriptor;
+  readonly inputTranscription: CapabilityDescriptor;
+  readonly outputTranscription: CapabilityDescriptor;
+  readonly activityDetection: CapabilityDescriptor;
+  readonly interruption: CapabilityDescriptor;
+  readonly contextCompression: CapabilityDescriptor;
   readonly localInference: CapabilityDescriptor;
   readonly limits: CapabilityLimits;
 }

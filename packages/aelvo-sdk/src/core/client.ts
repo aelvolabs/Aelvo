@@ -361,6 +361,9 @@ class ClientImpl implements AIClient {
 
   async connectRealtime(config: RealtimeSessionConfig): Promise<RealtimeSessionBoundary> {
     this.assertOpen();
+    if (config.model.trim().length === 0) {
+      throw new InvalidRequestError("RealtimeSessionConfig.model must not be empty", {});
+    }
     const id = config.provider ?? this.defaultProvider;
     if (id === undefined) {
       throw new InvalidConfigError("Provider ID is required for realtime connection", {});
@@ -372,7 +375,15 @@ class ClientImpl implements AIClient {
         { providerId: id, details: { operation: "connectRealtime" } },
       );
     }
-    return await adapter.connectRealtime(config);
+    const composedSignal =
+      config.signal === undefined
+        ? this.clientAbort.signal
+        : AbortSignal.any([this.clientAbort.signal, config.signal]);
+    return await adapter.connectRealtime({
+      ...config,
+      provider: id,
+      signal: composedSignal,
+    });
   }
 
   async close(): Promise<void> {

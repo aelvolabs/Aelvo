@@ -5,8 +5,10 @@ import type {
   InferenceResponse,
   InferenceStream,
 } from "../../contracts/inference.js";
+import type { RealtimeSessionBoundary, RealtimeSessionConfig } from "../../contracts/realtime.js";
 import { AelvoSdkError, InvalidConfigError } from "../../errors/sdk-error.js";
 import { validateTrustedEndpoint } from "../../transport/endpoint.js";
+import type { RealtimeTransport } from "../../transport/realtime.js";
 import type { ProviderAdapterContext, ProviderAdapterFactory, ProviderAdapterInstance } from "../adapter.js";
 import { getGoogleCapabilities, toGoogleModelMetadata } from "./capabilities.js";
 import { normalizeGoogleApiError } from "./errors.js";
@@ -15,6 +17,7 @@ import {
   parseGeminiGenerateResponse,
   type GoogleStructuredValidator,
 } from "./generation.js";
+import { connectGoogleLiveSession } from "./live/adapter.js";
 import {
   GEMINI_DEFAULT_BASE_URL,
   normalizeGeminiModelId,
@@ -26,6 +29,9 @@ import { streamGeminiGenerateContent } from "./streaming.js";
 
 export interface GoogleAdapterOptions {
   readonly baseUrl?: string;
+  readonly wsBaseUrl?: string;
+  readonly liveApiVersion?: "v1beta" | "v1alpha";
+  readonly realtimeTransport?: RealtimeTransport;
   readonly structuredValidator?: GoogleStructuredValidator;
 }
 
@@ -134,6 +140,21 @@ export function createGoogleAdapter(options: GoogleAdapterOptions = {}): Provide
             endpoint,
             http: context.http,
             resolveHeaders: () => resolveHeaders("stream"),
+            ...(context.telemetry === undefined ? {} : { telemetry: context.telemetry }),
+          });
+        },
+
+        async connectRealtime(config: RealtimeSessionConfig): Promise<RealtimeSessionBoundary> {
+          return await connectGoogleLiveSession({
+            config,
+            ...(context.credentials === undefined ? {} : { credentials: context.credentials }),
+            ...(options.wsBaseUrl === undefined
+              ? options.baseUrl === undefined
+                ? {}
+                : { baseUrl: options.baseUrl }
+              : { baseUrl: options.wsBaseUrl }),
+            ...(options.liveApiVersion === undefined ? {} : { apiVersion: options.liveApiVersion }),
+            ...(options.realtimeTransport === undefined ? {} : { transport: options.realtimeTransport }),
             ...(context.telemetry === undefined ? {} : { telemetry: context.telemetry }),
           });
         },
