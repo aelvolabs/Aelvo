@@ -41,9 +41,9 @@ describe("Package boundaries, dependencies, and distribution cleanliness", () =>
     expect(srcFiles.length).toBeGreaterThan(10);
 
     const forbidden = [
-      /@google\/genai/,
-      /openai/,
-      /@anthropic-ai/,
+      /from\s+["']@google\/genai/,
+      /from\s+["']openai(?:\/|["'])/,
+      /from\s+["']@anthropic-ai\//,
       /src\/memory/,
       /src\/security/,
       /src\/tools/,

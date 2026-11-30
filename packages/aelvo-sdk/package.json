@@ -40,6 +40,14 @@
       "types": "./dist/providers/google/index.d.ts",
       "default": "./dist/providers/google/index.js"
     },
+    "./providers/openai": {
+      "types": "./dist/providers/openai/index.d.ts",
+      "default": "./dist/providers/openai/index.js"
+    },
+    "./providers/compatible": {
+      "types": "./dist/providers/compatible/index.d.ts",
+      "default": "./dist/providers/compatible/index.js"
+    },
     "./transport": {
       "types": "./dist/transport/index.d.ts",
       "default": "./dist/transport/index.js"
