@@ -16,6 +16,7 @@ import {
   InvalidProtocolResponseError,
 } from "../../errors/sdk-error.js";
 import { resolveEndpointPath, validateTrustedEndpoint, type NormalizedEndpoint } from "../../transport/endpoint.js";
+import type { HttpTransport } from "../../transport/http.js";
 import type {
   ProviderAdapterContext,
   ProviderAdapterFactory,
@@ -188,6 +189,7 @@ export function createBedrockAdapter(options: BedrockAdapterOptions): ProviderAd
           let settled = false;
           const genFn = async function* (): AsyncGenerator<StreamEvent> {
             let secrets: readonly string[] = [];
+            let streamHandle: Awaited<ReturnType<HttpTransport["requestStream"]>> | undefined;
             try {
               const signed = await resolveSignedHeaders({
                 endpoint: runtimeEndpoint,
@@ -199,7 +201,7 @@ export function createBedrockAdapter(options: BedrockAdapterOptions): ProviderAd
               });
               secrets = signed.secrets;
 
-              const streamHandle = await context.http.requestStream({
+              streamHandle = await context.http.requestStream({
                 providerId: context.providerId,
                 endpoint: runtimeEndpoint,
                 method: "POST",
@@ -217,9 +219,10 @@ export function createBedrockAdapter(options: BedrockAdapterOptions): ProviderAd
               const decoder = new AwsEventStreamDecoder({ providerId: context.providerId });
               const blockState = new Map<
                 number,
-                { type: "text" | "thinking" | "tool_use"; text: string; id: string; name: string; json: string }
+                { type: "text" | "thinking" | "tool_use"; text: string; signature?: string; redacted?: boolean; id: string; name: string; json: string; jsonBytes: number }
               >();
               let finishReason: FinishReason = "unknown";
+              let sawMessageStop = false;
               let latestUsage: UsageMetadata | undefined;
               let metricsLatencyMs: number | undefined;
               const requestId = streamHandle.requestId;
@@ -239,7 +242,7 @@ export function createBedrockAdapter(options: BedrockAdapterOptions): ProviderAd
                 const eventType = String(headers[":event-type"] ?? "");
                 const rawJson = Buffer.from(payload).toString("utf8");
 
-                if (msgType === "exception") {
+                if (msgType === "exception" || msgType === "error") {
                   const excType = String(headers[":exception-type"] ?? eventType);
                   throw normalizeBedrockApiError({
                     status: 502,
@@ -260,16 +263,16 @@ export function createBedrockAdapter(options: BedrockAdapterOptions): ProviderAd
                   if (start?.toolUse !== undefined) {
                     const id = start.toolUse.toolUseId ?? `bedrock_call_${idx}`;
                     const name = start.toolUse.name ?? "";
-                    blockState.set(idx, { type: "tool_use", text: "", id, name, json: "" });
+                    blockState.set(idx, { type: "tool_use", text: "", id, name, json: "", jsonBytes: 0 });
                     yield { type: "tool_call_delta", index: idx, id, name, argumentsDelta: "" };
                   } else {
-                    blockState.set(idx, { type: "text", text: "", id: "", name: "", json: "" });
+                    blockState.set(idx, { type: "text", text: "", id: "", name: "", json: "", jsonBytes: 0 });
                   }
                 } else if (eventType === "contentBlockDelta") {
                   const idx = Number(data["contentBlockIndex"] ?? 0);
                   let st = blockState.get(idx);
                   if (st === undefined) {
-                    st = { type: "text", text: "", id: "", name: "", json: "" };
+                    st = { type: "text", text: "", id: "", name: "", json: "", jsonBytes: 0 };
                     blockState.set(idx, st);
                   }
                   const delta = data["delta"] as Record<string, unknown> | undefined;
@@ -277,16 +280,35 @@ export function createBedrockAdapter(options: BedrockAdapterOptions): ProviderAd
                     st.text += delta["text"];
                     yield { type: "text_delta", delta: delta["text"] };
                   } else if (delta?.["reasoningContent"] !== undefined) {
-                    const rc = delta["reasoningContent"] as { text?: string };
+                    const rc = delta["reasoningContent"] as {
+                      text?: string;
+                      signature?: string;
+                      redactedContent?: string;
+                    };
+                    st.type = "thinking";
+                    if (typeof rc.signature === "string" && rc.signature.length > 0) {
+                      st.signature = rc.signature;
+                    }
+                    if (typeof rc.redactedContent === "string" && rc.redactedContent.length > 0) {
+                      st.signature = rc.redactedContent;
+                      st.redacted = true;
+                    }
                     if (typeof rc.text === "string" && rc.text.length > 0) {
-                      st.type = "thinking";
                       st.text += rc.text;
                       yield { type: "thinking_delta", delta: rc.text };
                     }
                   } else if (delta?.["toolUse"] !== undefined) {
                     const tu = delta["toolUse"] as { input?: string };
                     const frag = tu.input ?? "";
+                    const fragBytes = Buffer.byteLength(frag, "utf8");
+                    if (st.jsonBytes + fragBytes > 1_048_576) {
+                      throw new InvalidProtocolResponseError(
+                        `Bedrock toolUse "${st.name}" arguments exceeded 1048576 bytes`,
+                        { providerId: context.providerId, stage: "stream_parse" },
+                      );
+                    }
                     st.json += frag;
+                    st.jsonBytes += fragBytes;
                     yield {
                       type: "tool_call_delta",
                       index: idx,
@@ -309,6 +331,12 @@ export function createBedrockAdapter(options: BedrockAdapterOptions): ProviderAd
                         { providerId: context.providerId, stage: "stream_parse", cause },
                       );
                     }
+                    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+                      throw new InvalidProtocolResponseError(
+                        `Bedrock toolUse "${st.name}" input must be a JSON object`,
+                        { providerId: context.providerId, stage: "stream_parse" },
+                      );
+                    }
                     yield {
                       type: "tool_call_complete",
                       index: idx,
@@ -321,6 +349,7 @@ export function createBedrockAdapter(options: BedrockAdapterOptions): ProviderAd
                     };
                   }
                 } else if (eventType === "messageStop") {
+                  sawMessageStop = true;
                   const sr = typeof data["stopReason"] === "string" ? data["stopReason"] : undefined;
                   const mapped = mapBedrockStopReason(sr);
                   if (mapped === "content_filter") {
@@ -353,22 +382,43 @@ export function createBedrockAdapter(options: BedrockAdapterOptions): ProviderAd
               }
               decoder.finish();
 
+              if (!sawMessageStop) {
+                throw new InvalidProtocolResponseError(
+                  "Bedrock ConverseStream ended abruptly before messageStop",
+                  { providerId: context.providerId, stage: "stream_parse" },
+                );
+              }
+
               const parts: MessagePart[] = [];
               const toolCalls: ToolCall[] = [];
               let fullText = "";
 
               for (const [, st] of [...blockState.entries()].sort((a, b) => a[0] - b[0])) {
-                if (st.type === "thinking" && st.text.length > 0) {
-                  parts.push({ type: "thinking", text: st.text });
+                if (st.type === "thinking" && (st.text.length > 0 || st.signature !== undefined)) {
+                  parts.push({
+                    type: "thinking",
+                    text: st.text,
+                    ...(st.signature === undefined ? {} : { signature: st.signature }),
+                    ...(st.redacted === true ? { redacted: true } : {}),
+                  });
                 } else if (st.type === "text" && st.text.length > 0) {
                   fullText += st.text;
                   parts.push({ type: "text", text: st.text });
                 } else if (st.type === "tool_use") {
                   const raw = st.json.trim().length === 0 ? "{}" : st.json;
+                  let parsed: unknown;
+                  try {
+                    parsed = JSON.parse(raw);
+                  } catch (cause) {
+                    throw new InvalidProtocolResponseError(
+                      `Bedrock toolUse "${st.name}" produced malformed JSON input`,
+                      { providerId: context.providerId, stage: "stream_parse", cause },
+                    );
+                  }
                   const call: ToolCall = {
                     id: st.id,
                     name: st.name,
-                    arguments: JSON.parse(raw) as Record<string, unknown>,
+                    arguments: parsed as Record<string, unknown>,
                     rawArguments: raw,
                   };
                   toolCalls.push(call);
@@ -410,6 +460,7 @@ export function createBedrockAdapter(options: BedrockAdapterOptions): ProviderAd
               throw normalized;
             } finally {
               callerSignal?.removeEventListener("abort", onCallerAbort);
+              await streamHandle?.close().catch(() => undefined);
             }
           };
 

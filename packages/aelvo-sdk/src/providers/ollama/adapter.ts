@@ -16,7 +16,7 @@ import type {
   ProviderAdapterFactory,
   ProviderAdapterInstance,
 } from "../adapter.js";
-import { LocalConcurrencyLimiter, type LocalConcurrencyOptions } from "../local/limiter.js";
+import { getSharedLocalConcurrencyLimiter, type LocalConcurrencyOptions } from "../local/limiter.js";
 import type {
   LocalLifecycleOperations,
   LocalModelInfo,
@@ -306,7 +306,7 @@ export function createOllamaAdapter(options: OllamaAdapterOptions = {}): Provide
           );
         })());
 
-      const limiter = new LocalConcurrencyLimiter(options.concurrency);
+      const limiter = getSharedLocalConcurrencyLimiter(endpoint.origin, options.concurrency);
       const http: HttpTransport = context.http;
 
       const lifecycle: LocalLifecycleOperations = {

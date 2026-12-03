@@ -29,6 +29,15 @@ function decodeHeaders(buf: Uint8Array, providerId: string): Record<string, stri
     const valType = buf[offset]!;
     offset += 1;
 
+    const requireRemaining = (needed: number): void => {
+      if (offset + needed > buf.byteLength) {
+        throw new InvalidProtocolResponseError("Truncated AWS EventStream header value", {
+          providerId,
+          stage: "stream_parse",
+        });
+      }
+    };
+
     switch (valType) {
       case 0: // bool true
         headers[name] = true;
@@ -37,40 +46,50 @@ function decodeHeaders(buf: Uint8Array, providerId: string): Record<string, stri
         headers[name] = false;
         break;
       case 2: // byte
+        requireRemaining(1);
         headers[name] = view.getInt8(offset);
         offset += 1;
         break;
       case 3: // short
+        requireRemaining(2);
         headers[name] = view.getInt16(offset, false);
         offset += 2;
         break;
       case 4: // int
+        requireRemaining(4);
         headers[name] = view.getInt32(offset, false);
         offset += 4;
         break;
       case 5: // long (8 bytes)
+        requireRemaining(8);
         headers[name] = Number(view.getBigInt64(offset, false));
         offset += 8;
         break;
       case 6: { // bytes
+        requireRemaining(2);
         const len = view.getUint16(offset, false);
         offset += 2;
+        requireRemaining(len);
         headers[name] = buf.slice(offset, offset + len);
         offset += len;
         break;
       }
       case 7: { // string
+        requireRemaining(2);
         const len = view.getUint16(offset, false);
         offset += 2;
+        requireRemaining(len);
         headers[name] = Buffer.from(buf.buffer, buf.byteOffset + offset, len).toString("utf8");
         offset += len;
         break;
       }
       case 8: // timestamp (8 bytes)
+        requireRemaining(8);
         headers[name] = Number(view.getBigInt64(offset, false));
         offset += 8;
         break;
       case 9: // uuid (16 bytes)
+        requireRemaining(16);
         headers[name] = buf.slice(offset, offset + 16);
         offset += 16;
         break;

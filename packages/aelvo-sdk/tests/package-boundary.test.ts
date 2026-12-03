@@ -28,7 +28,8 @@ describe("Package boundaries, dependencies, and distribution cleanliness", () =>
 
     expect(pkg.name).toBe("@aelvo/sdk");
     expect(pkg.type).toBe("module");
-    expect(Object.keys(pkg.dependencies ?? {})).toEqual([]);
+    // Only `ws` is permitted as a runtime dependency for transport-level maxPayload & perMessageDeflate control
+    expect(Object.keys(pkg.dependencies ?? {})).toEqual(["ws"]);
 
     for (const [subpath, target] of Object.entries(pkg.exports)) {
       expect(existsSync(resolve(SDK_ROOT, target.default)), `Missing built JS for ${subpath}`).toBe(true);

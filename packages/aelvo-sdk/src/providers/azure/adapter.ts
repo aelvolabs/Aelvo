@@ -233,21 +233,31 @@ export function createAzureOpenAIAdapter(
             return await executeOnce(false);
           } catch (err) {
             if (err instanceof AuthenticationError) {
-              return await executeOnce(true);
+              try {
+                return await executeOnce(true);
+              } catch (retryErr) {
+                return reclassifyDeploymentError(retryErr, deployment);
+              }
             }
             return reclassifyDeploymentError(err, deployment);
           }
         },
 
         stream(request: InferenceRequest): InferenceStream {
+          const requestedModel =
+            typeof request.model === "string" ? request.model : request.model.modelId;
+          const deployment = resolveDeployment(
+            requestedModel,
+            request.options?.extensions?.["deployment"],
+          );
+          const effectiveRequest =
+            apiMode === "v1" && deployment !== requestedModel
+              ? { ...request, model: deployment }
+              : request;
           const { modelId, body } = buildOpenAIChatRequestBody(
-            request,
+            effectiveRequest,
             { ...AZURE_CHAT_PROFILE, providerId: context.providerId },
             true,
-          );
-          const deployment = resolveDeployment(
-            modelId,
-            request.options?.extensions?.["deployment"],
           );
           const { path, query } = buildPathAndQuery(deployment, "chat/completions");
           return streamOpenAIChatCompletion({

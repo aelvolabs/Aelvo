@@ -128,6 +128,7 @@ export interface GeminiSafetyRating {
 }
 
 export interface GeminiCandidate {
+  index?: number;
   content?: {
     role?: string;
     parts?: GeminiPart[];

@@ -97,7 +97,7 @@ export function streamGeminiGenerateContent(params: {
         throw err;
       }
 
-      const sse = new SseDecoder({ providerId: "google", strictIncompleteTail: false });
+      const sse = new SseDecoder({ providerId, strictIncompleteTail: false });
       const syntheticCounter = { value: 0 };
       const allParts: MessagePart[] = [];
       const allToolCalls: ToolCall[] = [];
@@ -110,7 +110,7 @@ export function streamGeminiGenerateContent(params: {
 
       yield {
         type: "start",
-        providerId: "google",
+        providerId,
         modelId,
         ...(requestId === undefined ? {} : { requestId }),
       };
@@ -123,7 +123,7 @@ export function streamGeminiGenerateContent(params: {
         } catch (cause) {
           throw new InvalidProtocolResponseError(
             `Invalid JSON in Gemini SSE frame: ${cause instanceof Error ? cause.message : String(cause)}`,
-            { providerId: "google", stage: "stream_parse", cause },
+            { providerId, stage: "stream_parse", cause },
           );
         }
 
@@ -133,6 +133,7 @@ export function streamGeminiGenerateContent(params: {
             rawBody: rawData,
             ...(requestId === undefined ? {} : { requestId }),
             stage: "stream_parse",
+            extraSecrets: secrets,
           });
         }
 
@@ -143,17 +144,21 @@ export function streamGeminiGenerateContent(params: {
           throw new ContentFilterError(
             parsed.promptFeedback.blockReasonMessage ??
               `Gemini prompt blocked: ${parsed.promptFeedback.blockReason}`,
-            { providerId: "google", stage: "stream_parse" },
+            { providerId, stage: "stream_parse" },
           );
         }
 
-        const candidate = parsed.candidates?.[0];
+        const candidate =
+          parsed.candidates?.find((c) => c.index === undefined || c.index === 0) ??
+          (parsed.candidates !== undefined && parsed.candidates.length === 1 && parsed.candidates[0]?.index === undefined
+            ? parsed.candidates[0]
+            : undefined);
         if (candidate !== undefined) {
           const mappedFinish = mapGeminiFinishReason(candidate.finishReason);
           if (mappedFinish === "content_filter") {
             throw new ContentFilterError(
               candidate.finishMessage ?? `Gemini stream blocked (${candidate.finishReason})`,
-              { providerId: "google", stage: "stream_parse" },
+              { providerId, stage: "stream_parse" },
             );
           }
           if (mappedFinish !== "unknown") latestFinish = mappedFinish;
@@ -199,7 +204,7 @@ export function streamGeminiGenerateContent(params: {
 
       if (allParts.length === 0 && fullText.length === 0 && allToolCalls.length === 0) {
         throw new InvalidProtocolResponseError("Gemini SSE stream completed with zero usable parts", {
-          providerId: "google",
+          providerId,
           ...(requestId === undefined ? {} : { requestId }),
           stage: "stream_parse",
         });
@@ -213,7 +218,7 @@ export function streamGeminiGenerateContent(params: {
             : latestFinish;
 
       const finalResponse: InferenceResponse = {
-        providerId: "google",
+        providerId,
         modelId: resolvedModel,
         ...(requestId === undefined ? {} : { requestId }),
         message: { role: "assistant", content: allParts },

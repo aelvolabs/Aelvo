@@ -108,6 +108,7 @@ export function filterEligibleCandidates(
       providerId: entry.providerId,
       modelId: entry.modelId,
       endpointOrigin: entry.endpointOrigin,
+      ...(req.credentialScope === undefined ? {} : { credentialScope: req.credentialScope }),
       ...(req.workload === undefined ? {} : { workload: req.workload }),
     };
     const healthSnap = ctx.health.getSnapshot(healthScope);
@@ -122,14 +123,22 @@ export function filterEligibleCandidates(
       reject(entry, "privacy", "Local-only policy forbids external/cloud execution");
       continue;
     }
-    if (
-      req.privacy === "no-external-audio" &&
-      !entry.isLocal &&
-      ((req.requiredInputModalities?.includes("audio") ?? false) ||
-        (req.requiredOutputModalities?.includes("audio") ?? false) ||
-        req.operation === "realtime")
-    ) {
+    const needsAudio =
+      (req.requiredInputModalities?.includes("audio") ?? false) ||
+      (req.requiredOutputModalities?.includes("audio") ?? false) ||
+      (req.requiredCapabilities?.includes("audioInput") ?? false) ||
+      (req.requiredCapabilities?.includes("audioOutput") ?? false) ||
+      req.operation === "realtime";
+    if (req.privacy === "no-external-audio" && !entry.isLocal && needsAudio) {
       reject(entry, "privacy", "no-external-audio policy forbids sending audio to non-local provider");
+      continue;
+    }
+    if (
+      req.privacy === "approved-cloud-only" &&
+      !entry.isLocal &&
+      (req.allowedProviders === undefined || !req.allowedProviders.includes(entry.providerId))
+    ) {
+      reject(entry, "privacy", "approved-cloud-only policy forbids unapproved cloud providers");
       continue;
     }
     if (req.privacy === "specific-provider-only" && (req.allowedProviders === undefined || req.allowedProviders.length === 0)) {
@@ -220,6 +229,9 @@ export function filterEligibleCandidates(
       providerId: entry.providerId,
       modelId: entry.modelId,
       endpointOrigin: entry.endpointOrigin,
+      ...(entry.region === undefined ? {} : { region: entry.region }),
+      ...(req.tenantScope === undefined ? {} : { tenantScope: req.tenantScope }),
+      ...(req.credentialScope === undefined ? {} : { credentialScope: req.credentialScope }),
     });
     if (cb.getState() === "open") {
       reject(entry, "resource", "Circuit breaker is open");
@@ -283,13 +295,18 @@ export function filterEligibleCandidates(
         continue;
       }
     }
-    if (ctx.budget !== undefined && !ctx.budget.canReserve(estCost?.cost, req.strictBudget === true)) {
+    if (
+      ctx.budget !== undefined &&
+      !ctx.budget.canReserve(estCost?.cost, req.strictBudget === true, estCost?.currency)
+    ) {
       reject(
         entry,
         "budget",
         estCost === undefined
           ? "Strict budget enabled and model pricing is unknown"
-          : "Aggregate budget insufficient for estimated request cost",
+          : estCost.currency !== ctx.budget.currency
+            ? `Model pricing currency "${estCost.currency}" mismatches budget currency "${ctx.budget.currency}"`
+            : "Aggregate budget insufficient for estimated request cost",
       );
       continue;
     }

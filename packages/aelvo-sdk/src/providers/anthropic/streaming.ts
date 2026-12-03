@@ -71,11 +71,12 @@ export function streamAnthropicMessages(params: {
   let settled = false;
   const genFn = async function* (): AsyncGenerator<StreamEvent> {
     let secrets: readonly string[] = [];
+    let streamHandle: Awaited<ReturnType<HttpTransport["requestStream"]>> | undefined;
     try {
       const resolved = await params.resolveHeaders();
       secrets = resolved.secrets;
 
-      const streamHandle = await params.http.requestStream({
+      streamHandle = await params.http.requestStream({
         providerId: "anthropic",
         endpoint: params.endpoint,
         method: "POST",
@@ -295,7 +296,7 @@ export function streamAnthropicMessages(params: {
         yield* processFrame(frame.data);
       }
 
-      if (!sawMessageStop && orderedBlocks.length === 0) {
+      if (!sawMessageStop) {
         throw new InvalidProtocolResponseError(
           "Anthropic SSE stream ended abruptly before message_stop",
           { providerId: "anthropic", stage: "stream_parse" },
@@ -325,11 +326,25 @@ export function streamAnthropicMessages(params: {
           parts.push({ type: "text", text: block.text });
         } else if (block.type === "tool_use") {
           const raw = block.toolJson.trim().length === 0 ? "{}" : block.toolJson;
-          const parsed = JSON.parse(raw) as Record<string, unknown>;
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(raw);
+          } catch (cause) {
+            throw new InvalidProtocolResponseError(
+              `Anthropic streamed tool_use "${block.toolName}" produced malformed JSON`,
+              { providerId: "anthropic", stage: "stream_parse", cause },
+            );
+          }
+          if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+            throw new InvalidProtocolResponseError(
+              `Anthropic streamed tool_use "${block.toolName}" input must be a JSON object`,
+              { providerId: "anthropic", stage: "stream_parse" },
+            );
+          }
           const call: ToolCall = {
             id: block.toolId,
             name: block.toolName,
-            arguments: parsed,
+            arguments: parsed as Record<string, unknown>,
             rawArguments: raw,
           };
           toolCalls.push(call);
@@ -370,6 +385,7 @@ export function streamAnthropicMessages(params: {
       throw normalized;
     } finally {
       callerSignal?.removeEventListener("abort", onCallerAbort);
+      await streamHandle?.close().catch(() => undefined);
     }
   };
 

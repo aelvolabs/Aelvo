@@ -53,6 +53,7 @@ export function composeSignals(params: {
 
   if (params.timeoutMs !== undefined && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0) {
     timer = setTimeout(() => {
+      if (internal.signal.aborted) return;
       didTimeout = true;
       internal.abort(
         new TimeoutError(`Deadline of ${params.timeoutMs}ms exceeded`, {

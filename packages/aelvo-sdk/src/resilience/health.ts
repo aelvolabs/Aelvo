@@ -77,6 +77,7 @@ interface LatencySample {
 
 interface MutableHealthRecord {
   state: ProviderHealthState;
+  lastNonDisabledState: ProviderHealthState;
   disabled: boolean;
   totalSuccess: number;
   totalFailure: number;
@@ -139,6 +140,7 @@ export class ProviderHealthTracker {
     if (rec === undefined) {
       rec = {
         state: "unknown",
+        lastNonDisabledState: "unknown",
         disabled: false,
         totalSuccess: 0,
         totalFailure: 0,
@@ -171,8 +173,11 @@ export class ProviderHealthTracker {
 
   setDisabled(scope: HealthScope, disabled: boolean): void {
     const rec = this.getOrCreate(scope);
+    if (disabled && !rec.disabled) {
+      rec.lastNonDisabledState = rec.state;
+    }
     rec.disabled = disabled;
-    rec.state = disabled ? "disabled" : rec.lastObservedAtMs === undefined ? "unknown" : "healthy";
+    rec.state = disabled ? "disabled" : rec.lastNonDisabledState;
   }
 
   recordSuccess(
@@ -237,11 +242,12 @@ export class ProviderHealthTracker {
     }
     if (error instanceof RateLimitError) {
       rec.state = "rate_limited";
-      const retryAfter =
+      const rawRetryAfter =
         metrics.retryAfterMs ??
         (error instanceof AelvoSdkError ? error.retryAfterMs : undefined) ??
         5_000;
-      rec.rateLimitedUntilMs = tsMs + Math.max(0, retryAfter);
+      const retryAfter = Number.isFinite(rawRetryAfter) && rawRetryAfter >= 0 ? rawRetryAfter : 5_000;
+      rec.rateLimitedUntilMs = tsMs + retryAfter;
       return;
     }
     if (
@@ -332,6 +338,8 @@ export class ProviderHealthTracker {
       tsMs >= rec.rateLimitedUntilMs
     ) {
       effectiveState = "degraded";
+    } else if (effectiveState === "unavailable" && stale) {
+      effectiveState = "unknown";
     }
 
     const validSuccessLatencies = rec.samples

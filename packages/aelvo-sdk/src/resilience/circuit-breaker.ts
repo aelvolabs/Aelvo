@@ -24,6 +24,7 @@ export interface CircuitBreakerOptions {
 
 export interface CircuitBreakerSnapshot {
   readonly state: CircuitState;
+  readonly epoch: number;
   readonly consecutiveFailures: number;
   readonly halfOpenInFlight: number;
   readonly openedAtMs: number | undefined;
@@ -31,7 +32,7 @@ export interface CircuitBreakerSnapshot {
 }
 
 function shouldIgnoreForCircuit(err: unknown): boolean {
-  if (
+  return (
     err instanceof CancellationError ||
     err instanceof InvalidRequestError ||
     err instanceof InvalidConfigError ||
@@ -42,18 +43,16 @@ function shouldIgnoreForCircuit(err: unknown): boolean {
     err instanceof AuthorizationError ||
     err instanceof BillingError ||
     err instanceof QuotaExhaustedError
-  ) {
-    return true;
-  }
-  return false;
+  );
 }
 
 /**
- * 3-state circuit breaker (closed -> open -> half_open) with bounded concurrent
+ * 3-state circuit breaker (closed -> open -> half_open) with epoch-isolated
  * half-open probes, deterministic clock injection, and caller-error isolation.
  */
 export class CircuitBreaker {
   private state: CircuitState = "closed";
+  private epoch = 0;
   private consecutiveFailures = 0;
   private halfOpenInFlight = 0;
   private openedAtMs: number | undefined;
@@ -85,6 +84,7 @@ export class CircuitBreaker {
   getSnapshot(): CircuitBreakerSnapshot {
     return {
       state: this.getState(),
+      epoch: this.epoch,
       consecutiveFailures: this.consecutiveFailures,
       halfOpenInFlight: this.halfOpenInFlight,
       openedAtMs: this.openedAtMs,
@@ -93,37 +93,39 @@ export class CircuitBreaker {
   }
 
   /**
-   * Attempts to acquire execution admission. Returns `{ allowed: true, isProbe }`
-   * or `{ allowed: false }`. Atomically accounts for `halfOpenInFlight` to prevent
-   * concurrent probe overflow.
+   * Attempts to acquire execution admission. Returns `{ allowed, isProbe, epoch }`.
    */
-  tryAcquire(): { readonly allowed: boolean; readonly isProbe: boolean } {
+  tryAcquire(): { readonly allowed: boolean; readonly isProbe: boolean; readonly epoch: number } {
     const ts = this.now();
     if (this.state === "closed") {
-      return { allowed: true, isProbe: false };
+      return { allowed: true, isProbe: false, epoch: this.epoch };
     }
     if (this.state === "open") {
       if (this.openedAtMs !== undefined && ts - this.openedAtMs >= this.recoveryTimeoutMs) {
         this.state = "half_open";
+        this.epoch += 1;
         this.halfOpenInFlight = 1;
-        return { allowed: true, isProbe: true };
+        return { allowed: true, isProbe: true, epoch: this.epoch };
       }
-      return { allowed: false, isProbe: false };
+      return { allowed: false, isProbe: false, epoch: this.epoch };
     }
-    // half_open
     if (this.halfOpenInFlight < this.halfOpenMaxProbes) {
       this.halfOpenInFlight += 1;
-      return { allowed: true, isProbe: true };
+      return { allowed: true, isProbe: true, epoch: this.epoch };
     }
-    return { allowed: false, isProbe: false };
+    return { allowed: false, isProbe: false, epoch: this.epoch };
   }
 
-  recordSuccess(isProbe = false): void {
-    if (isProbe && this.halfOpenInFlight > 0) {
-      this.halfOpenInFlight -= 1;
+  recordSuccess(isProbe = false, probeEpoch?: number): void {
+    if (isProbe) {
+      if (probeEpoch !== undefined && probeEpoch !== this.epoch) {
+        return; // Stale probe from earlier epoch must not mutate newer breaker state
+      }
+      if (this.halfOpenInFlight > 0) this.halfOpenInFlight -= 1;
     }
     if (this.state === "half_open") {
       this.state = "closed";
+      this.epoch += 1;
       this.consecutiveFailures = 0;
       this.halfOpenInFlight = 0;
       this.openedAtMs = undefined;
@@ -134,15 +136,23 @@ export class CircuitBreaker {
     }
   }
 
-  recordFailure(error: unknown, isProbe = false): void {
-    if (isProbe && this.halfOpenInFlight > 0) {
-      this.halfOpenInFlight -= 1;
+  recordFailure(error: unknown, isProbe = false, probeEpoch?: number): void {
+    if (isProbe) {
+      if (probeEpoch !== undefined && probeEpoch !== this.epoch) {
+        return;
+      }
+      if (this.halfOpenInFlight > 0) this.halfOpenInFlight -= 1;
     }
     if (shouldIgnoreForCircuit(error)) {
       return;
     }
+    if (this.state === "open") {
+      // Do not extend outage window on concurrent failures from already-open state
+      return;
+    }
     if (this.state === "half_open") {
       this.state = "open";
+      this.epoch += 1;
       this.openedAtMs = this.now();
       this.halfOpenInFlight = 0;
       this.totalTrips += 1;
@@ -151,6 +161,7 @@ export class CircuitBreaker {
     this.consecutiveFailures += 1;
     if (this.consecutiveFailures >= this.failureThreshold) {
       this.state = "open";
+      this.epoch += 1;
       this.openedAtMs = this.now();
       this.totalTrips += 1;
     }
@@ -162,7 +173,7 @@ export class CircuitBreaker {
         stage: "request",
       });
     }
-    const { allowed, isProbe } = this.tryAcquire();
+    const { allowed, isProbe, epoch } = this.tryAcquire();
     if (!allowed) {
       throw new ResourceExhaustedError(
         `Circuit breaker "${this.scopeId}" is ${this.getState()}`,
@@ -171,16 +182,17 @@ export class CircuitBreaker {
     }
     try {
       const result = await fn();
-      this.recordSuccess(isProbe);
+      this.recordSuccess(isProbe, epoch);
       return result;
     } catch (err) {
-      this.recordFailure(err, isProbe);
+      this.recordFailure(err, isProbe, epoch);
       throw err;
     }
   }
 
   reset(): void {
     this.state = "closed";
+    this.epoch += 1;
     this.consecutiveFailures = 0;
     this.halfOpenInFlight = 0;
     this.openedAtMs = undefined;
@@ -188,8 +200,8 @@ export class CircuitBreaker {
 }
 
 /**
- * Registry scoping circuit breakers per `(providerId, modelId, endpointOrigin)` so
- * an unavailable model does not trip unrelated models on the same provider.
+ * Registry scoping circuit breakers per `(providerId, endpointOrigin, modelId,
+ * region, tenantScope, credentialScope)` to prevent cross-model or cross-tenant bleed.
  */
 export class CircuitBreakerRegistry {
   private readonly breakers = new Map<string, CircuitBreaker>();
@@ -203,8 +215,18 @@ export class CircuitBreakerRegistry {
     readonly providerId: string;
     readonly modelId?: string;
     readonly endpointOrigin?: string;
+    readonly region?: string;
+    readonly tenantScope?: string;
+    readonly credentialScope?: string;
   }): CircuitBreaker {
-    const key = `${scope.providerId}\u0000${scope.endpointOrigin ?? "*"}\u0000${scope.modelId ?? "*"}`;
+    const key = [
+      scope.providerId,
+      scope.endpointOrigin ?? "*",
+      scope.modelId ?? "*",
+      scope.region ?? "*",
+      scope.tenantScope ?? "*",
+      scope.credentialScope ?? "*",
+    ].join("\u0000");
     let cb = this.breakers.get(key);
     if (cb === undefined) {
       cb = new CircuitBreaker(key, this.defaults);

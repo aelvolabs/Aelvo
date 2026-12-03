@@ -179,7 +179,8 @@ export class HttpTransport {
         );
       }
 
-      const rawBytes = await readBoundedBytes(response.body, maxBytes, options.providerId, composed.signal);
+      const effectiveMaxBytes = response.ok ? maxBytes : Math.min(maxBytes, 1024 * 1024);
+      const rawBytes = await readBoundedBytes(response.body, effectiveMaxBytes, options.providerId, composed.signal);
       const text = new TextDecoder("utf-8").decode(rawBytes);
 
       if (!response.ok) {
@@ -279,12 +280,15 @@ export class HttpTransport {
     const body = response.body;
     let closed = false;
     let totalBytes = 0;
+    let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 
     const close = async (): Promise<void> => {
       if (closed) return;
       closed = true;
       composed.dispose();
-      if (body !== null && !body.locked) {
+      if (activeReader !== undefined) {
+        await activeReader.cancel().catch(() => undefined);
+      } else if (body !== null && !body.locked) {
         await body.cancel().catch(() => undefined);
       }
     };
@@ -300,6 +304,7 @@ export class HttpTransport {
           return;
         }
         const reader = body.getReader();
+        activeReader = reader;
         try {
           while (true) {
             if (composed.signal.aborted) {
@@ -325,6 +330,7 @@ export class HttpTransport {
         } catch (err) {
           normalizeThrown(err);
         } finally {
+          activeReader = undefined;
           await reader.cancel().catch(() => undefined);
           reader.releaseLock();
           await close();

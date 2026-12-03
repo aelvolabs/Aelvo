@@ -73,7 +73,9 @@ export async function executeWithRetry<T>(
   } = {},
 ): Promise<T> {
   const policy: RetryPolicy = { ...DEFAULT_RETRY_POLICY, ...options.policy };
-  const maxAttempts = Math.max(1, policy.maxAttempts);
+  const maxAttempts = Number.isFinite(policy.maxAttempts)
+    ? Math.min(100, Math.max(1, Math.floor(policy.maxAttempts)))
+    : 1;
   const startedAt = Date.now();
   let lastError: unknown;
 

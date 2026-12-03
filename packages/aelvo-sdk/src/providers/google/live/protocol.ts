@@ -60,9 +60,9 @@ export interface GeminiLiveServerMessage {
 export function buildGeminiLiveWsUrl(params: {
   readonly baseUrl?: string;
   readonly apiVersion?: "v1beta" | "v1alpha";
-  readonly apiKey: string;
+  readonly apiKey?: string;
 }): URL {
-  const isEphemeral = params.apiKey.startsWith("auth_tokens/");
+  const isEphemeral = params.apiKey?.startsWith("auth_tokens/") ?? false;
   const apiVersion = params.apiVersion ?? (isEphemeral ? "v1alpha" : "v1beta");
   const method = isEphemeral ? "BidiGenerateContentConstrained" : "BidiGenerateContent";
   const keyParam = isEphemeral ? "access_token" : "key";
@@ -74,7 +74,9 @@ export function buildGeminiLiveWsUrl(params: {
 
   const basePath = parsed.pathname.replace(/\/+$/, "");
   parsed.pathname = `${basePath}/ws/google.ai.generativelanguage.${apiVersion}.GenerativeService.${method}`;
-  parsed.searchParams.set(keyParam, params.apiKey);
+  if (params.apiKey !== undefined) {
+    parsed.searchParams.set(keyParam, params.apiKey);
+  }
   return parsed;
 }
 

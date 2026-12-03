@@ -7,6 +7,7 @@ import {
 } from "../accounting/usage-budget.js";
 import {
   buildResponseCacheKey,
+  isCacheEligibleRequest,
   RequestCoalescer,
   ResponseCache,
   type CacheKeyContext,
@@ -27,19 +28,23 @@ import type { AIClient } from "../core/client.js";
 import {
   AelvoSdkError,
   CancellationError,
+  ConnectionError,
   InvalidConfigError,
   InvalidRequestError,
   RateLimitError,
+  ResourceExhaustedError,
+  TimeoutError,
   UnsupportedCapabilityError,
 } from "../errors/sdk-error.js";
 import { CircuitBreakerRegistry } from "../resilience/circuit-breaker.js";
 import { ProviderHealthTracker } from "../resilience/health.js";
 import { AdaptiveRateLimiter } from "../resilience/rate-limiter.js";
 import { filterEligibleCandidates } from "./constraints.js";
-import { scoreEligibleCandidates } from "./scoring.js";
+import { scoreEligibleCandidates, selectTopEligibleCandidate } from "./scoring.js";
 import type {
   FallbackAttemptRecord,
   RoutingDecision,
+  RoutingOperation,
   RoutingPolicyConfig,
   RoutingTaskRequirements,
 } from "./types.js";
@@ -73,8 +78,14 @@ export interface ModelRouter {
   readonly rateLimiter: AdaptiveRateLimiter;
   readonly usageLedger: UsageLedger;
   readonly budget: BudgetManager;
-  select(requirements: RoutingTaskRequirements): Promise<RoutingDecision>;
-  revalidate(decision: RoutingDecision): Promise<RoutingDecision>;
+  select(
+    requirements: RoutingTaskRequirements,
+    options?: { readonly topOnly?: boolean },
+  ): Promise<RoutingDecision>;
+  revalidate(
+    decision: RoutingDecision,
+    actualRequirements?: RoutingTaskRequirements,
+  ): Promise<RoutingDecision>;
   generate(
     decisionOrRequirements: RoutingDecision | RoutingTaskRequirements,
     request: InferenceRequest,
@@ -124,6 +135,78 @@ function isNonFallbackError(err: unknown): boolean {
   );
 }
 
+function isAmbiguousTransmissionError(err: unknown): boolean {
+  return (
+    err instanceof TimeoutError ||
+    err instanceof CancellationError ||
+    err instanceof ConnectionError
+  );
+}
+
+/**
+ * Derives actual execution-time requirements from the real request payload so
+ * a caller cannot obtain a text-only decision and then substitute audio, tools,
+ * structured outputs, or oversized context at execution time.
+ */
+function deriveActualRequirements(
+  base: RoutingTaskRequirements,
+  operation: RoutingOperation,
+  request?: InferenceRequest,
+  tokenizer?: Tokenizer,
+  rtConfig?: Omit<RealtimeSessionConfig, "model"> & { readonly model?: string },
+): RoutingTaskRequirements {
+  const inputMods = new Set(base.requiredInputModalities ?? []);
+  const outputMods = new Set(base.requiredOutputModalities ?? []);
+  let requireTools = base.requireTools === true;
+  let requireStructuredOutput = base.requireStructuredOutput === true;
+  let estimatedInputTokens = base.estimatedInputTokens;
+  let maxOutputTokens = base.maxOutputTokens;
+
+  if (request !== undefined) {
+    for (const msg of request.messages) {
+      for (const part of msg.content) {
+        if (part.type === "image") inputMods.add("image");
+        if (part.type === "audio") inputMods.add("audio");
+        if (part.type === "video") inputMods.add("video");
+      }
+    }
+    if (request.tools !== undefined && request.tools.length > 0) {
+      requireTools = true;
+    }
+    if (request.options?.structuredOutput !== undefined) {
+      requireStructuredOutput = true;
+    }
+    if (request.options?.maxOutputTokens !== undefined) {
+      maxOutputTokens = Math.max(maxOutputTokens ?? 0, request.options.maxOutputTokens);
+    }
+    const diag = evaluateContextBudget({
+      request,
+      ...(tokenizer === undefined ? {} : { tokenizer }),
+    });
+    estimatedInputTokens = Math.max(estimatedInputTokens ?? 0, diag.estimatedInputTokens);
+  }
+
+  if (rtConfig !== undefined) {
+    for (const mod of rtConfig.responseModalities ?? []) {
+      if (mod.toLowerCase() === "audio") outputMods.add("audio");
+    }
+    if (rtConfig.tools !== undefined && rtConfig.tools.length > 0) {
+      requireTools = true;
+    }
+  }
+
+  return {
+    ...base,
+    operation,
+    ...(inputMods.size > 0 ? { requiredInputModalities: [...inputMods] } : {}),
+    ...(outputMods.size > 0 ? { requiredOutputModalities: [...outputMods] } : {}),
+    ...(requireTools ? { requireTools: true } : {}),
+    ...(requireStructuredOutput ? { requireStructuredOutput: true } : {}),
+    ...(estimatedInputTokens !== undefined ? { estimatedInputTokens } : {}),
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+  };
+}
+
 export function createModelRouter(config: ModelRouterConfig): ModelRouter {
   const catalog = config.catalog;
   const health = config.health ?? new ProviderHealthTracker({ ...(config.now === undefined ? {} : { now: config.now }) });
@@ -155,7 +238,10 @@ export function createModelRouter(config: ModelRouterConfig): ModelRouter {
     allowExperimental: config.policy?.allowExperimental ?? false,
   };
 
-  const select = async (requirements: RoutingTaskRequirements): Promise<RoutingDecision> => {
+  const select = async (
+    requirements: RoutingTaskRequirements,
+    options: { readonly topOnly?: boolean } = {},
+  ): Promise<RoutingDecision> => {
     const effectiveReq: RoutingTaskRequirements = {
       ...requirements,
       allowExperimental: requirements.allowExperimental ?? policy.allowExperimental,
@@ -185,6 +271,22 @@ export function createModelRouter(config: ModelRouterConfig): ModelRouter {
       );
     }
 
+    if (options.topOnly === true) {
+      const top = selectTopEligibleCandidate(eligible, effectiveReq, health, config.policy?.weights)!;
+      return {
+        selected: top.entry,
+        rankedCandidates: [top.entry],
+        excludedCandidates: excluded,
+        scores: [top.breakdown],
+        requirements: effectiveReq,
+        decidedAtMs: now(),
+        explanation:
+          `Selected ${top.entry.providerId}/${top.entry.modelId} ` +
+          `(score=${top.breakdown.totalScore}, eligible=${eligible.length}, excluded=${excluded.length}, mode=top_one` +
+          `${top.breakdown.uncertain ? ", uncertain=true" : ""})`,
+      };
+    }
+
     const { ranked, scores } = scoreEligibleCandidates(
       eligible,
       effectiveReq,
@@ -208,17 +310,37 @@ export function createModelRouter(config: ModelRouterConfig): ModelRouter {
     };
   };
 
-  const revalidate = async (decision: RoutingDecision): Promise<RoutingDecision> => {
-    const { eligible } = filterEligibleCandidates([decision.selected], decision.requirements, {
+  const revalidate = async (
+    decision: RoutingDecision,
+    actualRequirements?: RoutingTaskRequirements,
+  ): Promise<RoutingDecision> => {
+    const reqs = actualRequirements ?? decision.requirements;
+    // Resolve fresh catalog entry so caller cannot forge/mutate decision.selected
+    const freshSelected =
+      catalog.getModel(decision.selected.providerId, decision.selected.modelId) ?? decision.selected;
+    const { eligible } = filterEligibleCandidates([freshSelected], reqs, {
       catalog,
       health,
       circuitBreakers,
       budget,
     });
     if (eligible.length > 0) {
-      return decision;
+      // Also revalidate fallback candidates so stale/broken fallbacks are pruned
+      const fallbackEntries = decision.rankedCandidates
+        .slice(1)
+        .map((c) => catalog.getModel(c.providerId, c.modelId) ?? c);
+      const validFallbacks =
+        fallbackEntries.length > 0
+          ? filterEligibleCandidates(fallbackEntries, reqs, { catalog, health, circuitBreakers, budget }).eligible
+          : [];
+      return {
+        ...decision,
+        selected: eligible[0]!,
+        rankedCandidates: [eligible[0]!, ...validFallbacks],
+        requirements: reqs,
+      };
     }
-    return await select(decision.requirements);
+    return await select(reqs);
   };
 
   const buildAttemptList = (decision: RoutingDecision): CatalogModelEntry[] => {
@@ -240,6 +362,8 @@ export function createModelRouter(config: ModelRouterConfig): ModelRouter {
         !candidate.isLocal &&
         ((decision.requirements.requiredInputModalities?.includes("audio") ?? false) ||
           (decision.requirements.requiredOutputModalities?.includes("audio") ?? false) ||
+          (decision.requirements.requiredCapabilities?.includes("audioInput") ?? false) ||
+          (decision.requirements.requiredCapabilities?.includes("audioOutput") ?? false) ||
           decision.requirements.operation === "realtime")
       ) {
         continue;
@@ -253,9 +377,12 @@ export function createModelRouter(config: ModelRouterConfig): ModelRouter {
     decisionOrReq: RoutingDecision | RoutingTaskRequirements,
     request: InferenceRequest,
   ): Promise<RoutedGenerateResult> => {
+    const baseReqs = isDecision(decisionOrReq) ? decisionOrReq.requirements : decisionOrReq;
+    const actualReqs = deriveActualRequirements(baseReqs, "generate", request, config.tokenizer);
     const initialDecision = isDecision(decisionOrReq)
-      ? await revalidate(decisionOrReq)
-      : await select(decisionOrReq);
+      ? await revalidate(decisionOrReq, actualReqs)
+      : await select(actualReqs);
+
     const candidates = buildAttemptList(initialDecision);
     const requestId = `req_${randomUUID()}`;
     const attempts: FallbackAttemptRecord[] = [];
@@ -266,12 +393,17 @@ export function createModelRouter(config: ModelRouterConfig): ModelRouter {
       const attemptId = `${requestId}_a${i}`;
       const client = resolveClientForProvider(config.clients, candidate.providerId);
 
-      // Context-budget check before transport
       const ctxDiag = evaluateContextBudget({
         request,
         ...(candidate.capabilities.limits.maxContextTokens === undefined
           ? {}
           : { maxContextTokens: candidate.capabilities.limits.maxContextTokens }),
+        ...(candidate.capabilities.limits.maxInputTokens === undefined
+          ? {}
+          : { maxInputTokens: candidate.capabilities.limits.maxInputTokens }),
+        ...(candidate.capabilities.limits.maxOutputTokens === undefined
+          ? {}
+          : { maxOutputTokens: candidate.capabilities.limits.maxOutputTokens }),
         ...(config.tokenizer === undefined ? {} : { tokenizer: config.tokenizer }),
       });
       assertContextFits(ctxDiag, candidate.providerId);
@@ -279,6 +411,7 @@ export function createModelRouter(config: ModelRouterConfig): ModelRouter {
       const cacheCtx: CacheKeyContext = {
         providerId: candidate.providerId,
         endpointOrigin: candidate.endpointOrigin,
+        ...(candidate.region === undefined ? {} : { region: candidate.region }),
         modelId: candidate.modelId,
         ...(initialDecision.requirements.tenantScope === undefined
           ? {}
@@ -315,39 +448,54 @@ export function createModelRouter(config: ModelRouterConfig): ModelRouter {
         };
       }
 
-      const estCost = estimateCostFromPricing(candidate.pricing, {
-        inputTokens: ctxDiag.estimatedInputTokens,
-        outputTokens: ctxDiag.reservedOutputTokens,
-      });
-      let budgetReservation: BudgetReservation | undefined;
-      if (estCost !== undefined) {
-        budgetReservation = budget.reserve(estCost.cost, candidate.providerId);
-      }
-
       const scope = {
         providerId: candidate.providerId,
         modelId: candidate.modelId,
         endpointOrigin: candidate.endpointOrigin,
+        ...(initialDecision.requirements.credentialScope === undefined
+          ? {}
+          : { credentialScope: initialDecision.requirements.credentialScope }),
+        ...(initialDecision.requirements.tenantScope === undefined
+          ? {}
+          : { tenantScope: initialDecision.requirements.tenantScope }),
         ...(initialDecision.requirements.workload === undefined
           ? {}
           : { workload: initialDecision.requirements.workload }),
       };
 
-      let permit: Awaited<ReturnType<AdaptiveRateLimiter["acquire"]>> | undefined;
-      const t0 = now();
-      try {
-        permit = await rateLimiter.acquire(scope, {
-          estimatedTokens: ctxDiag.totalEstimatedTokens,
-          ...(request.options?.signal === undefined ? {} : { signal: request.options.signal }),
+      const executeUpstream = async (sharedSignal?: AbortSignal): Promise<InferenceResponse> => {
+        const estCost = estimateCostFromPricing(candidate.pricing, {
+          inputTokens: ctxDiag.estimatedInputTokens,
+          outputTokens: ctxDiag.reservedOutputTokens,
         });
+        const budgetReservation: BudgetReservation | undefined =
+          estCost !== undefined ? budget.reserve(estCost.cost, candidate.providerId, estCost.currency) : undefined;
 
-        const cb = circuitBreakers.get({
-          providerId: candidate.providerId,
-          modelId: candidate.modelId,
-          endpointOrigin: candidate.endpointOrigin,
-        });
+        let permit: Awaited<ReturnType<AdaptiveRateLimiter["acquire"]>> | undefined;
+        const t0 = now();
+        try {
+          permit = await rateLimiter.acquire(scope, {
+            estimatedTokens: ctxDiag.totalEstimatedTokens,
+            ...(sharedSignal !== undefined
+              ? { signal: sharedSignal }
+              : request.options?.signal !== undefined
+                ? { signal: request.options.signal }
+                : {}),
+          });
 
-        const runCall = async (sharedSignal?: AbortSignal): Promise<InferenceResponse> => {
+          const cb = circuitBreakers.get({
+            providerId: candidate.providerId,
+            modelId: candidate.modelId,
+            endpointOrigin: candidate.endpointOrigin,
+            ...(candidate.region === undefined ? {} : { region: candidate.region }),
+            ...(initialDecision.requirements.tenantScope === undefined
+              ? {}
+              : { tenantScope: initialDecision.requirements.tenantScope }),
+            ...(initialDecision.requirements.credentialScope === undefined
+              ? {}
+              : { credentialScope: initialDecision.requirements.credentialScope }),
+          });
+
           const routedReq: InferenceRequest = {
             ...request,
             provider: candidate.providerId,
@@ -356,60 +504,74 @@ export function createModelRouter(config: ModelRouterConfig): ModelRouter {
               ? {}
               : { options: { ...request.options, signal: sharedSignal } }),
           };
-          return await cb.execute(() => client.generate(routedReq), routedReq.options?.signal);
-        };
+          const response = await cb.execute(() => client.generate(routedReq), routedReq.options?.signal);
 
-        const response =
-          coalescer !== undefined && cacheCtx.privacy === "standard" && (request.tools?.length ?? 0) === 0
-            ? await coalescer.execute(
-                buildResponseCacheKey(request, cacheCtx),
-                (sharedSignal) => runCall(sharedSignal),
-                request.options?.signal,
-              )
-            : await runCall();
+          const latencyMs = Math.max(0, now() - t0);
+          const totalTokens =
+            response.usage?.totalTokens ??
+            (response.usage?.inputTokens !== undefined || response.usage?.outputTokens !== undefined
+              ? (response.usage.inputTokens ?? 0) + (response.usage.outputTokens ?? 0)
+              : undefined);
+          permit.reconcileTokens(totalTokens);
 
-        const latencyMs = Math.max(0, now() - t0);
-        const totalTokens =
-          response.usage?.totalTokens ??
-          (response.usage?.inputTokens !== undefined || response.usage?.outputTokens !== undefined
-            ? (response.usage.inputTokens ?? 0) + (response.usage.outputTokens ?? 0)
-            : undefined);
-        permit.reconcileTokens(totalTokens);
+          const usageRec = usageLedger.recordFromMetadata({
+            requestId,
+            attemptId,
+            providerId: candidate.providerId,
+            modelId: candidate.modelId,
+            operation: "generate",
+            usage: response.usage,
+            ...(candidate.pricing === undefined ? {} : { pricing: candidate.pricing }),
+            settled: true,
+            succeeded: true,
+            nowMs: now(),
+          });
+          budgetReservation?.reconcile(usageRec.actualCost);
 
-        const usageRec = usageLedger.recordFromMetadata({
-          requestId,
-          attemptId,
-          providerId: candidate.providerId,
-          modelId: candidate.modelId,
-          operation: "generate",
-          usage: response.usage,
-          ...(candidate.pricing === undefined ? {} : { pricing: candidate.pricing }),
-          settled: true,
-          succeeded: true,
-          nowMs: now(),
-        });
-        budgetReservation?.reconcile(usageRec.actualCost);
+          health.recordSuccess(scope, {
+            latencyMs,
+            queueDelayMs: permit.waitMs,
+            ...(response.usage?.outputTokens !== undefined && latencyMs > 0
+              ? { throughputTps: (response.usage.outputTokens / latencyMs) * 1_000 }
+              : {}),
+          });
+          catalog.recordExecutionOutcome({
+            providerId: candidate.providerId,
+            modelId: candidate.modelId,
+            success: true,
+          });
+          cache.set(request, cacheCtx, response);
+          return response;
+        } catch (err) {
+          if (isAmbiguousTransmissionError(err)) {
+            // Ambiguous request may have incurred provider charges: reconcile conservatively instead of releasing
+            budgetReservation?.reconcile(undefined);
+          } else {
+            budgetReservation?.release();
+          }
+          throw err;
+        } finally {
+          permit?.release();
+        }
+      };
 
-        health.recordSuccess(scope, {
-          latencyMs,
-          queueDelayMs: permit.waitMs,
-          ...(response.usage?.outputTokens !== undefined && latencyMs > 0
-            ? { throughputTps: (response.usage.outputTokens / latencyMs) * 1_000 }
-            : {}),
-        });
-        catalog.recordExecutionOutcome({
-          providerId: candidate.providerId,
-          modelId: candidate.modelId,
-          success: true,
-        });
-        cache.set(request, cacheCtx, response);
+      const tAttempt = now();
+      try {
+        const canCoalesce = coalescer !== undefined && isCacheEligibleRequest(request, cacheCtx);
+        const response = canCoalesce
+          ? await coalescer.execute(
+              buildResponseCacheKey(request, cacheCtx),
+              (sharedSignal) => executeUpstream(sharedSignal),
+              request.options?.signal,
+            )
+          : await executeUpstream();
 
         attempts.push({
           attemptIndex: i,
           providerId: candidate.providerId,
           modelId: candidate.modelId,
           succeeded: true,
-          latencyMs,
+          latencyMs: Math.max(0, now() - tAttempt),
           reason: i === 0 ? "primary" : "fallback_succeeded",
         });
 
@@ -421,8 +583,7 @@ export function createModelRouter(config: ModelRouterConfig): ModelRouter {
         };
       } catch (err) {
         lastError = err;
-        const latencyMs = Math.max(0, now() - t0);
-        budgetReservation?.release();
+        const latencyMs = Math.max(0, now() - tAttempt);
         const code = err instanceof AelvoSdkError ? err.code : "ERROR";
 
         if (err instanceof RateLimitError && err.retryAfterMs !== undefined) {
@@ -454,8 +615,6 @@ export function createModelRouter(config: ModelRouterConfig): ModelRouter {
         if (isNonFallbackError(err)) {
           throw err;
         }
-      } finally {
-        permit?.release();
       }
     }
 
@@ -477,9 +636,11 @@ export function createModelRouter(config: ModelRouterConfig): ModelRouter {
     void responsePromise.catch(() => undefined);
 
     const streamGen = async function* (): AsyncGenerator<StreamEvent> {
+      const baseReqs = isDecision(decisionOrReq) ? decisionOrReq.requirements : decisionOrReq;
+      const actualReqs = deriveActualRequirements(baseReqs, "stream", request, config.tokenizer);
       const decision = isDecision(decisionOrReq)
-        ? await revalidate(decisionOrReq)
-        : await select(decisionOrReq);
+        ? await revalidate(decisionOrReq, actualReqs)
+        : await select(actualReqs);
       const candidates = buildAttemptList(decision);
       const requestId = `req_${randomUUID()}`;
       let lastError: unknown;
@@ -488,10 +649,39 @@ export function createModelRouter(config: ModelRouterConfig): ModelRouter {
         const candidate = candidates[i]!;
         const attemptId = `${requestId}_a${i}`;
         const client = resolveClientForProvider(config.clients, candidate.providerId);
+
+        const ctxDiag = evaluateContextBudget({
+          request,
+          ...(candidate.capabilities.limits.maxContextTokens === undefined
+            ? {}
+            : { maxContextTokens: candidate.capabilities.limits.maxContextTokens }),
+          ...(candidate.capabilities.limits.maxInputTokens === undefined
+            ? {}
+            : { maxInputTokens: candidate.capabilities.limits.maxInputTokens }),
+          ...(candidate.capabilities.limits.maxOutputTokens === undefined
+            ? {}
+            : { maxOutputTokens: candidate.capabilities.limits.maxOutputTokens }),
+          ...(config.tokenizer === undefined ? {} : { tokenizer: config.tokenizer }),
+        });
+        assertContextFits(ctxDiag, candidate.providerId);
+
+        const estCost = estimateCostFromPricing(candidate.pricing, {
+          inputTokens: ctxDiag.estimatedInputTokens,
+          outputTokens: ctxDiag.reservedOutputTokens,
+        });
+        const budgetReservation: BudgetReservation | undefined =
+          estCost !== undefined ? budget.reserve(estCost.cost, candidate.providerId, estCost.currency) : undefined;
+
         const scope = {
           providerId: candidate.providerId,
           modelId: candidate.modelId,
           endpointOrigin: candidate.endpointOrigin,
+          ...(decision.requirements.credentialScope === undefined
+            ? {}
+            : { credentialScope: decision.requirements.credentialScope }),
+          ...(decision.requirements.tenantScope === undefined
+            ? {}
+            : { tenantScope: decision.requirements.tenantScope }),
           ...(decision.requirements.workload === undefined
             ? {}
             : { workload: decision.requirements.workload }),
@@ -504,19 +694,26 @@ export function createModelRouter(config: ModelRouterConfig): ModelRouter {
 
         try {
           permit = await rateLimiter.acquire(scope, {
-            estimatedTokens: decision.requirements.estimatedInputTokens ?? 512,
+            estimatedTokens: ctxDiag.totalEstimatedTokens,
             signal: localAbort.signal,
           });
           const cb = circuitBreakers.get({
             providerId: candidate.providerId,
             modelId: candidate.modelId,
             endpointOrigin: candidate.endpointOrigin,
+            ...(candidate.region === undefined ? {} : { region: candidate.region }),
+            ...(decision.requirements.tenantScope === undefined
+              ? {}
+              : { tenantScope: decision.requirements.tenantScope }),
+            ...(decision.requirements.credentialScope === undefined
+              ? {}
+              : { credentialScope: decision.requirements.credentialScope }),
           });
-          const { allowed, isProbe } = cb.tryAcquire();
+          const { allowed, isProbe, epoch } = cb.tryAcquire();
           if (!allowed) {
-            throw new InvalidRequestError(
+            throw new ResourceExhaustedError(
               `Circuit breaker open for ${candidate.providerId}/${candidate.modelId}`,
-              { providerId: candidate.providerId, stage: "request" },
+              { providerId: candidate.providerId, stage: "request", retryable: true },
             );
           }
 
@@ -551,14 +748,14 @@ export function createModelRouter(config: ModelRouterConfig): ModelRouter {
             }
 
             const finalRes = await inner.response;
-            cb.recordSuccess(isProbe);
+            cb.recordSuccess(isProbe, epoch);
             const latencyMs = Math.max(0, now() - t0);
             health.recordSuccess(scope, {
               latencyMs,
               ...(firstTokenMs === undefined ? {} : { firstTokenMs }),
               queueDelayMs: permit.waitMs,
             });
-            usageLedger.recordFromMetadata({
+            const usageRec = usageLedger.recordFromMetadata({
               requestId,
               attemptId,
               providerId: candidate.providerId,
@@ -570,16 +767,21 @@ export function createModelRouter(config: ModelRouterConfig): ModelRouter {
               succeeded: true,
               nowMs: now(),
             });
+            budgetReservation?.reconcile(usageRec.actualCost);
             resolveResponse(finalRes);
             return;
           } catch (err) {
-            cb.recordFailure(err, isProbe);
+            cb.recordFailure(err, isProbe, epoch);
             throw err;
           }
         } catch (err) {
           lastError = err;
+          if (hasEmittedOutput || isAmbiguousTransmissionError(err)) {
+            budgetReservation?.reconcile(undefined);
+          } else {
+            budgetReservation?.release();
+          }
           health.recordFailure(scope, err, { latencyMs: Math.max(0, now() - t0) });
-          // Never silently restart a stream after partial output has been emitted
           if (hasEmittedOutput || isNonFallbackError(err)) {
             rejectResponse(err);
             throw err;
@@ -607,15 +809,20 @@ export function createModelRouter(config: ModelRouterConfig): ModelRouter {
     decisionOrReq: RoutingDecision | RoutingTaskRequirements,
     request: EmbeddingRequest,
   ): Promise<{ readonly response: EmbeddingResponse; readonly decision: RoutingDecision }> => {
+    const baseReqs = isDecision(decisionOrReq) ? decisionOrReq.requirements : decisionOrReq;
+    const actualReqs = deriveActualRequirements(baseReqs, "embed", undefined, config.tokenizer);
     const decision = isDecision(decisionOrReq)
-      ? await revalidate(decisionOrReq)
-      : await select(decisionOrReq);
+      ? await revalidate(decisionOrReq, actualReqs)
+      : await select(actualReqs);
     const client = resolveClientForProvider(config.clients, decision.selected.providerId);
     const t0 = now();
     const scope = {
       providerId: decision.selected.providerId,
       modelId: decision.selected.modelId,
       endpointOrigin: decision.selected.endpointOrigin,
+      ...(decision.requirements.credentialScope === undefined
+        ? {}
+        : { credentialScope: decision.requirements.credentialScope }),
       workload: "embedding" as const,
     };
     try {
@@ -636,10 +843,21 @@ export function createModelRouter(config: ModelRouterConfig): ModelRouter {
     decisionOrReq: RoutingDecision | RoutingTaskRequirements,
     rtConfig: Omit<RealtimeSessionConfig, "model"> & { readonly model?: string },
   ): Promise<{ readonly session: RealtimeSessionBoundary; readonly decision: RoutingDecision }> => {
+    const baseReqs = isDecision(decisionOrReq) ? decisionOrReq.requirements : decisionOrReq;
+    const actualReqs = deriveActualRequirements(baseReqs, "realtime", undefined, config.tokenizer, rtConfig);
     const decision = isDecision(decisionOrReq)
-      ? await revalidate(decisionOrReq)
-      : await select(decisionOrReq);
+      ? await revalidate(decisionOrReq, actualReqs)
+      : await select(actualReqs);
 
+    if (
+      rtConfig.model !== undefined &&
+      rtConfig.model !== decision.selected.modelId
+    ) {
+      throw new InvalidRequestError(
+        `Realtime model substitution rejected: routed decision selected "${decision.selected.modelId}", got "${rtConfig.model}"`,
+        { providerId: decision.selected.providerId, stage: "validation" },
+      );
+    }
     if (decision.selected.capabilities.realtimeSessions.support !== "supported") {
       throw new UnsupportedCapabilityError(
         `Model "${decision.selected.modelId}" does not support native realtime sessions`,
@@ -653,13 +871,16 @@ export function createModelRouter(config: ModelRouterConfig): ModelRouter {
       providerId: decision.selected.providerId,
       modelId: decision.selected.modelId,
       endpointOrigin: decision.selected.endpointOrigin,
+      ...(decision.requirements.credentialScope === undefined
+        ? {}
+        : { credentialScope: decision.requirements.credentialScope }),
       workload: "realtime" as const,
     };
     try {
       const session = await client.connectRealtime({
         ...rtConfig,
         provider: decision.selected.providerId,
-        model: rtConfig.model ?? decision.selected.modelId,
+        model: decision.selected.modelId,
       });
       health.recordSuccess(scope, { latencyMs: Math.max(0, now() - t0) });
       return { session, decision };

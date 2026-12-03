@@ -225,7 +225,19 @@ export function streamOpenAIChatCompletion(params: {
             }
 
             for (const tc of delta.tool_calls ?? []) {
-              const tcIndex = tc.index ?? 0;
+              const tcIndex =
+                typeof tc.index === "number"
+                  ? tc.index
+                  : typeof tc.id === "string" && tc.id.length > 0
+                    ? (() => {
+                        for (const [k, existing] of cand.toolCalls.entries()) {
+                          if (existing.id === tc.id) return k;
+                        }
+                        return cand.toolCalls.size;
+                      })()
+                    : cand.toolCalls.size > 0
+                      ? cand.toolCalls.size - 1
+                      : 0;
               let acc = cand.toolCalls.get(tcIndex);
               if (acc === undefined) {
                 acc = {
@@ -309,7 +321,7 @@ export function streamOpenAIChatCompletion(params: {
       }
 
       const primary = getCandidate(0);
-      if (!sawDoneMarker && primary.finishReason === "unknown" && primary.toolCalls.size === 0 && primary.text.length === 0) {
+      if (!sawDoneMarker && primary.finishReason === "unknown") {
         throw new InvalidProtocolResponseError(
           `${params.providerId} stream ended abruptly before completion`,
           { providerId: params.providerId, stage: "stream_parse" },
@@ -369,6 +381,7 @@ export function streamOpenAIChatCompletion(params: {
       throw normalized;
     } finally {
       callerSignal?.removeEventListener("abort", onCallerAbort);
+      await streamHandle?.close().catch(() => undefined);
     }
   };
 

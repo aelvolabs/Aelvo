@@ -219,11 +219,22 @@ export async function executeGoogleCountTokens(params: {
   const { modelId, body } = buildGeminiRequestBody(params.request);
   const { headers, secrets } = await params.resolveHeaders();
 
-  const countBody: Record<string, unknown> = {
-    contents: body.contents,
-    ...(body.systemInstruction === undefined ? {} : { systemInstruction: body.systemInstruction }),
-    ...(body.tools === undefined ? {} : { tools: body.tools }),
-  };
+  const isVertexPath = params.path?.includes("/publishers/") === true;
+  const countBody: Record<string, unknown> =
+    !isVertexPath && (body.systemInstruction !== undefined || body.tools !== undefined)
+      ? {
+          generateContentRequest: {
+            model: `models/${modelId}`,
+            contents: body.contents,
+            ...(body.systemInstruction === undefined ? {} : { systemInstruction: body.systemInstruction }),
+            ...(body.tools === undefined ? {} : { tools: body.tools }),
+          },
+        }
+      : {
+          contents: body.contents,
+          ...(body.systemInstruction === undefined ? {} : { systemInstruction: body.systemInstruction }),
+          ...(body.tools === undefined ? {} : { tools: body.tools }),
+        };
 
   const res = await params.http.requestJson<GeminiCountTokensResponseWire>({
     providerId: params.providerId,

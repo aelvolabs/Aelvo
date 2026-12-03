@@ -10,6 +10,7 @@ import type { Message, MessagePart, ToolCall } from "../../../contracts/messages
 import type { TelemetrySink } from "../../../contracts/telemetry.js";
 import {
   AelvoSdkError,
+  ContentFilterError,
   InvalidProtocolResponseError,
   InvalidRequestError,
 } from "../../../errors/sdk-error.js";
@@ -248,14 +249,20 @@ export function parseOpenAIResponsesResponse(params: {
 }): InferenceResponse {
   const { data } = params;
   if (data.status === "failed" || data.error !== undefined) {
-    throw new InvalidProtocolResponseError(
-      data.error?.message ?? "OpenAI Responses request failed",
-      {
-        providerId: "openai",
-        stage: "response",
-        ...(data.error?.code === undefined ? {} : { providerErrorCode: data.error.code }),
-      },
-    );
+    throw normalizeOpenAIApiError({
+      providerId: "openai",
+      status: 502,
+      rawBody: JSON.stringify({ error: data.error ?? { message: "OpenAI Responses request failed" } }),
+      ...(params.requestId === undefined ? {} : { requestId: params.requestId }),
+      stage: "response",
+    });
+  }
+  if (data.status === "incomplete" && data.incomplete_details?.reason === "content_filter") {
+    throw new ContentFilterError("OpenAI Responses output blocked by content filter", {
+      providerId: "openai",
+      ...(params.requestId === undefined ? {} : { requestId: params.requestId }),
+      stage: "response",
+    });
   }
 
   const parts: MessagePart[] = [];
@@ -271,6 +278,9 @@ export function parseOpenAIResponsesResponse(params: {
         if (c.type === "output_text" && typeof c.text === "string" && c.text.length > 0) {
           text += c.text;
           parts.push({ type: "text", text: c.text });
+        } else if (c.type === "refusal" && typeof c.refusal === "string" && c.refusal.length > 0) {
+          text += c.refusal;
+          parts.push({ type: "text", text: c.refusal });
         }
       }
     } else if (item.type === "function_call") {
@@ -283,6 +293,12 @@ export function parseOpenAIResponsesResponse(params: {
         throw new InvalidProtocolResponseError(
           `OpenAI Responses function_call "${name}" returned malformed JSON arguments`,
           { providerId: "openai", stage: "response", cause },
+        );
+      }
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        throw new InvalidProtocolResponseError(
+          `OpenAI Responses function_call "${name}" arguments must be a JSON object`,
+          { providerId: "openai", stage: "response" },
         );
       }
       const call: ToolCall = {
@@ -415,11 +431,12 @@ export function streamOpenAIResponsesGenerate(params: {
   let settled = false;
   const genFn = async function* (): AsyncGenerator<StreamEvent> {
     let secrets: readonly string[] = [];
+    let streamHandle: Awaited<ReturnType<HttpTransport["requestStream"]>> | undefined;
     try {
       const resolved = await params.resolveHeaders();
       secrets = resolved.secrets;
 
-      const streamHandle = await params.http.requestStream({
+      streamHandle = await params.http.requestStream({
         providerId: "openai",
         endpoint: params.endpoint,
         method: "POST",
@@ -527,6 +544,12 @@ export function streamOpenAIResponsesGenerate(params: {
             entry = { index: nextCallIndex++, callId: itemId, name: "", args: "", completed: false };
             itemCalls.set(itemId, entry);
           }
+          if (Buffer.byteLength(entry.args, "utf8") + Buffer.byteLength(delta, "utf8") > 1_048_576) {
+            throw new InvalidProtocolResponseError(
+              `OpenAI Responses streamed tool_call "${entry.name || entry.callId}" arguments exceeded 1048576 bytes`,
+              { providerId: "openai", stage: "stream_parse" },
+            );
+          }
           entry.args += delta;
           yield {
             type: "tool_call_delta",
@@ -557,6 +580,12 @@ export function streamOpenAIResponsesGenerate(params: {
                 { providerId: "openai", stage: "stream_parse", cause },
               );
             }
+            if (typeof parsedArgs !== "object" || parsedArgs === null || Array.isArray(parsedArgs)) {
+              throw new InvalidProtocolResponseError(
+                `OpenAI Responses streamed tool_call "${entry.name}" arguments must be a JSON object`,
+                { providerId: "openai", stage: "stream_parse" },
+              );
+            }
             entry.completed = true;
             yield {
               type: "tool_call_complete",
@@ -569,8 +598,8 @@ export function streamOpenAIResponsesGenerate(params: {
               },
             };
           }
-        } else if (type === "response.completed" || type === "response.incomplete") {
-          finalWire = evt["response"] as OpenAIResponsesWire | undefined;
+        } else if (type === "response.completed" || type === "response.incomplete" || type === "response.cancelled") {
+          finalWire = (evt["response"] as OpenAIResponsesWire | undefined) ?? (type === "response.cancelled" ? { status: "cancelled" } : undefined);
           const usage = mapResponsesUsage(finalWire?.usage);
           if (usage !== undefined) yield { type: "usage", usage };
         }
@@ -585,27 +614,22 @@ export function streamOpenAIResponsesGenerate(params: {
         yield* processFrame(frame.data);
       }
 
-      const finalResponse =
-        finalWire !== undefined
-          ? parseOpenAIResponsesResponse({
-              data: finalWire,
-              modelId,
-              ...(responseId === undefined ? {} : { requestId: responseId }),
-            })
-          : (() => {
-              const parts: MessagePart[] = [];
-              if (thinking.length > 0) parts.push({ type: "thinking", text: thinking });
-              if (text.length > 0) parts.push({ type: "text", text });
-              return {
-                providerId: "openai",
-                modelId,
-                ...(responseId === undefined ? {} : { requestId: responseId }),
-                message: { role: "assistant" as const, content: parts },
-                text,
-                toolCalls: [],
-                finishReason: "stop" as FinishReason,
-              };
-            })();
+      if (finalWire === undefined) {
+        throw new InvalidProtocolResponseError(
+          "OpenAI Responses stream terminated before completion event",
+          {
+            providerId: "openai",
+            ...(responseId === undefined ? {} : { requestId: responseId }),
+            stage: "stream_parse",
+          },
+        );
+      }
+
+      const finalResponse = parseOpenAIResponsesResponse({
+        data: finalWire,
+        modelId,
+        ...(responseId === undefined ? {} : { requestId: responseId }),
+      });
 
       settled = true;
       resolveResponse(finalResponse);
@@ -624,6 +648,7 @@ export function streamOpenAIResponsesGenerate(params: {
       throw normalized;
     } finally {
       callerSignal?.removeEventListener("abort", onCallerAbort);
+      await streamHandle?.close().catch(() => undefined);
     }
   };
 

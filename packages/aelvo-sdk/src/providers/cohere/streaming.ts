@@ -7,7 +7,7 @@ import type {
 } from "../../contracts/inference.js";
 import type { MessagePart, ToolCall } from "../../contracts/messages.js";
 import type { TelemetrySink } from "../../contracts/telemetry.js";
-import { AelvoSdkError, InvalidProtocolResponseError } from "../../errors/sdk-error.js";
+import { AelvoSdkError, ContentFilterError, InvalidProtocolResponseError } from "../../errors/sdk-error.js";
 import { SseDecoder } from "../../streaming/sse.js";
 import type { NormalizedEndpoint } from "../../transport/endpoint.js";
 import type { HttpTransport } from "../../transport/http.js";
@@ -66,11 +66,12 @@ export function streamCohereChat(params: {
   let settled = false;
   const genFn = async function* (): AsyncGenerator<StreamEvent> {
     let secrets: readonly string[] = [];
+    let streamHandle: Awaited<ReturnType<HttpTransport["requestStream"]>> | undefined;
     try {
       const resolved = await params.resolveHeaders();
       secrets = resolved.secrets;
 
-      const streamHandle = await params.http.requestStream({
+      streamHandle = await params.http.requestStream({
         providerId: "cohere",
         endpoint: params.endpoint,
         method: "POST",
@@ -244,7 +245,16 @@ export function streamCohereChat(params: {
         if (type === "message-end") {
           sawMessageEnd = true;
           const fr = delta?.["finish_reason"];
-          if (typeof fr === "string") finishReason = mapCohereFinishReason(fr);
+          if (typeof fr === "string") {
+            finishReason = mapCohereFinishReason(fr);
+            if (finishReason === "content_filter") {
+              throw new ContentFilterError("Cohere stream blocked due to toxic/unsafe content", {
+                providerId: "cohere",
+                ...(requestId === undefined ? {} : { requestId }),
+                stage: "stream_parse",
+              });
+            }
+          }
           const usage = mapCohereUsage(delta?.["usage"] as CohereUsageWire | undefined);
           if (usage !== undefined) {
             latestUsage = usage;
@@ -258,8 +268,8 @@ export function streamCohereChat(params: {
       }
       for (const frame of sse.finish()) yield* processFrame(frame.data);
 
-      if (!sawMessageEnd && text.length === 0 && toolCallsMap.size === 0) {
-        throw new InvalidProtocolResponseError("Cohere SSE stream ended abruptly", {
+      if (!sawMessageEnd) {
+        throw new InvalidProtocolResponseError("Cohere SSE stream ended abruptly before message-end", {
           providerId: "cohere",
           stage: "stream_parse",
         });
@@ -268,10 +278,25 @@ export function streamCohereChat(params: {
       const completedCalls: ToolCall[] = [];
       for (const acc of [...toolCallsMap.values()].sort((a, b) => a.index - b.index)) {
         const raw = acc.args.trim().length === 0 ? "{}" : acc.args;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch (cause) {
+          throw new InvalidProtocolResponseError(
+            `Cohere streamed tool call "${acc.name}" produced malformed JSON`,
+            { providerId: "cohere", stage: "stream_parse", cause },
+          );
+        }
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+          throw new InvalidProtocolResponseError(
+            `Cohere streamed tool call "${acc.name}" arguments must be a JSON object`,
+            { providerId: "cohere", stage: "stream_parse" },
+          );
+        }
         completedCalls.push({
           id: acc.id,
           name: acc.name,
-          arguments: JSON.parse(raw) as Record<string, unknown>,
+          arguments: parsed as Record<string, unknown>,
           rawArguments: raw,
         });
       }
@@ -309,6 +334,7 @@ export function streamCohereChat(params: {
       throw normalized;
     } finally {
       callerSignal?.removeEventListener("abort", onCallerAbort);
+      await streamHandle?.close().catch(() => undefined);
     }
   };
 

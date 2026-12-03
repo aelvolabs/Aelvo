@@ -5,7 +5,11 @@ export {
   type ModelRouterConfig,
   type RoutedGenerateResult,
 } from "./router.js";
-export { DEFAULT_ROUTING_WEIGHTS, scoreEligibleCandidates } from "./scoring.js";
+export {
+  DEFAULT_ROUTING_WEIGHTS,
+  scoreEligibleCandidates,
+  selectTopEligibleCandidate,
+} from "./scoring.js";
 export {
   getCapabilityDescriptor,
   type ExcludedCandidate,

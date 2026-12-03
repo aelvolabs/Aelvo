@@ -85,8 +85,8 @@ describe("Resilience, accounting, context budget, and response cache", () => {
     clock += 1_000;
     const probe1 = m1.tryAcquire();
     const probe2 = m1.tryAcquire();
-    expect(probe1).toEqual({ allowed: true, isProbe: true });
-    expect(probe2).toEqual({ allowed: false, isProbe: false });
+    expect(probe1).toMatchObject({ allowed: true, isProbe: true });
+    expect(probe2).toMatchObject({ allowed: false, isProbe: false });
 
     m1.recordSuccess(true);
     expect(m1.getState()).toBe("closed");
@@ -151,10 +151,10 @@ describe("Resilience, accounting, context budget, and response cache", () => {
       settled: false,
       succeeded: true,
     });
-    // Cumulative/retry overwrite for same requestId does not double-count
+    // Cumulative overwrite within the same attemptId does not double-count
     ledger.recordFromMetadata({
       requestId: "r1",
-      attemptId: "r1_a1",
+      attemptId: "r1_a0",
       providerId: "openai",
       modelId: "gpt-4o",
       operation: "generate",
@@ -165,6 +165,22 @@ describe("Resilience, accounting, context budget, and response cache", () => {
     });
     expect(ledger.getTotals().outputTokens).toBe(80);
     expect(ledger.getTotals().requestCount).toBe(1);
+
+    // Distinct billable attemptId under the same requestId (e.g. fallback after partial stream) accumulates
+    ledger.recordFromMetadata({
+      requestId: "r1",
+      attemptId: "r1_a1",
+      providerId: "openai",
+      modelId: "gpt-4o",
+      operation: "generate",
+      usage: { inputTokens: 100, outputTokens: 50 },
+      pricing,
+      settled: true,
+      succeeded: true,
+    });
+    expect(ledger.getTotals().outputTokens).toBe(130);
+    expect(ledger.getTotals().requestCount).toBe(1);
+    expect(ledger.getTotals().attemptCount).toBe(2);
 
     const budget = new BudgetManager({ maxTotalCost: 0.05 });
     const r1 = budget.reserve(0.03);

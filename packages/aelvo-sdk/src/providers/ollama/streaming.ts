@@ -51,8 +51,9 @@ export function streamOllamaNative(params: {
 
   let settled = false;
   const genFn = async function* (): AsyncGenerator<StreamEvent> {
+    let streamHandle: Awaited<ReturnType<HttpTransport["requestStream"]>> | undefined;
     try {
-      const streamHandle = await params.http.requestStream({
+      streamHandle = await params.http.requestStream({
         providerId: "ollama",
         endpoint: params.endpoint,
         method: "POST",
@@ -85,7 +86,7 @@ export function streamOllamaNative(params: {
       const processLine = function* (chunk: OllamaChatResponseWire): Generator<StreamEvent> {
         if (typeof chunk.error === "string" && chunk.error.length > 0) {
           throw normalizeOllamaApiError({
-            status: 500,
+            status: /not found/i.test(chunk.error) ? 404 : 500,
             rawBody: JSON.stringify({ error: chunk.error }),
             stage: "stream_parse",
           });
@@ -184,6 +185,7 @@ export function streamOllamaNative(params: {
       throw normalized;
     } finally {
       callerSignal?.removeEventListener("abort", onCallerAbort);
+      await streamHandle?.close().catch(() => undefined);
     }
   };
 

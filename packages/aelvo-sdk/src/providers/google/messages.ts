@@ -122,7 +122,12 @@ function validateMimeType(mimeType: string, kind: "image" | "audio" | "file"): v
 function partToGemini(part: MessagePart): GeminiPart {
   switch (part.type) {
     case "text":
-      return { text: part.text };
+      return {
+        text: part.text,
+        ...(typeof part.providerMetadata?.["thoughtSignature"] === "string"
+          ? { thoughtSignature: part.providerMetadata["thoughtSignature"] }
+          : {}),
+      };
     case "thinking":
       return {
         thought: true,

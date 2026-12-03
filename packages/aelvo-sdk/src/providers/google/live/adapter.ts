@@ -84,9 +84,14 @@ class GoogleLiveDriver implements RealtimeProtocolDriver {
       url = buildGeminiLiveWsUrl({
         ...(this.params.baseUrl === undefined ? {} : { baseUrl: this.params.baseUrl }),
         ...(this.params.apiVersion === undefined ? {} : { apiVersion: this.params.apiVersion }),
-        apiKey: valid.token,
       });
       headers["authorization"] = `Bearer ${valid.token}`;
+    } else if (valid.kind === "oauth_token") {
+      url = buildGeminiLiveWsUrl({
+        ...(this.params.baseUrl === undefined ? {} : { baseUrl: this.params.baseUrl }),
+        ...(this.params.apiVersion === undefined ? {} : { apiVersion: this.params.apiVersion }),
+      });
+      headers["authorization"] = `${valid.tokenType ?? "Bearer"} ${valid.accessToken}`;
     } else {
       throw new InvalidRequestError(
         `Unsupported credential kind "${valid.kind}" for Gemini Live WebSocket`,

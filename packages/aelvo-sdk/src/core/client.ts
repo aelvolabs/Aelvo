@@ -16,6 +16,7 @@ import type { RealtimeSessionBoundary, RealtimeSessionConfig } from "../contract
 import type { TelemetrySink } from "../contracts/telemetry.js";
 import {
   AelvoSdkError,
+  CancellationError,
   InvalidConfigError,
   InvalidRequestError,
   UnsupportedOperationError,
@@ -304,10 +305,17 @@ class ClientImpl implements AIClient {
     };
 
     const gen = iteratorFactory();
-    return {
+    const wrappedStream: InferenceStream = {
       response: responsePromise,
       abort: (reason?: string) => {
-        localAbort.abort(reason ?? "Stream aborted by caller");
+        const msg = reason ?? "Stream aborted by caller";
+        localAbort.abort(new CancellationError(msg, { providerId, stage: "stream_parse" }));
+        composed.dispose();
+        localAbort.signal.removeEventListener("abort", onLocalAbort);
+        if (!settled) {
+          settled = true;
+          rejectResponse(new CancellationError(msg, { providerId, stage: "stream_parse" }));
+        }
         this.telemetry?.emit({
           type: "request_cancelled",
           operation: "stream",
@@ -315,8 +323,21 @@ class ClientImpl implements AIClient {
           cancellationLatencyMs: 0,
         });
       },
-      [Symbol.asyncIterator]: () => gen,
+      [Symbol.asyncIterator]: () => ({
+        next: () => gen.next(),
+        return: async (value?: unknown) => {
+          composed.dispose();
+          localAbort.signal.removeEventListener("abort", onLocalAbort);
+          if (!settled) {
+            settled = true;
+            rejectResponse(new CancellationError("Stream consumer closed early", { providerId, stage: "stream_parse" }));
+          }
+          return await gen.return(value as never);
+        },
+        throw: (err?: unknown) => gen.throw(err),
+      }),
     };
+    return wrappedStream;
   }
 
   async embed(request: EmbeddingRequest): Promise<EmbeddingResponse> {
@@ -326,14 +347,30 @@ class ClientImpl implements AIClient {
       request.model,
       this.defaultProvider,
     );
-    const adapter = await this.registry.getInstance(providerId);
-    if (adapter.embed === undefined) {
-      throw new UnsupportedOperationError(
-        `Provider "${providerId}" does not implement embeddings`,
-        { providerId, details: { operation: "embed", modelId } },
-      );
+    assertSafeExtensions(request.extensions, providerId);
+    const composed = composeSignals({
+      ...(request.signal === undefined ? {} : { callerSignal: request.signal }),
+      clientSignal: this.clientAbort.signal,
+      ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
+      providerId,
+    });
+    try {
+      const adapter = await this.registry.getInstance(providerId);
+      if (adapter.embed === undefined) {
+        throw new UnsupportedOperationError(
+          `Provider "${providerId}" does not implement embeddings`,
+          { providerId, details: { operation: "embed", modelId } },
+        );
+      }
+      return await adapter.embed({
+        ...request,
+        provider: providerId,
+        model: { providerId, modelId },
+        signal: composed.signal,
+      });
+    } finally {
+      composed.dispose();
     }
-    return await adapter.embed({ ...request, provider: providerId, model: { providerId, modelId } });
   }
 
   async rerank(request: RerankRequest): Promise<RerankResponse> {
@@ -343,14 +380,29 @@ class ClientImpl implements AIClient {
       request.model,
       this.defaultProvider,
     );
-    const adapter = await this.registry.getInstance(providerId);
-    if (adapter.rerank === undefined) {
-      throw new UnsupportedOperationError(
-        `Provider "${providerId}" does not implement reranking`,
-        { providerId, details: { operation: "rerank", modelId } },
-      );
+    const composed = composeSignals({
+      ...(request.signal === undefined ? {} : { callerSignal: request.signal }),
+      clientSignal: this.clientAbort.signal,
+      ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
+      providerId,
+    });
+    try {
+      const adapter = await this.registry.getInstance(providerId);
+      if (adapter.rerank === undefined) {
+        throw new UnsupportedOperationError(
+          `Provider "${providerId}" does not implement reranking`,
+          { providerId, details: { operation: "rerank", modelId } },
+        );
+      }
+      return await adapter.rerank({
+        ...request,
+        provider: providerId,
+        model: { providerId, modelId },
+        signal: composed.signal,
+      });
+    } finally {
+      composed.dispose();
     }
-    return await adapter.rerank({ ...request, provider: providerId, model: { providerId, modelId } });
   }
 
   async capabilities(providerId?: string, modelId?: string): Promise<ProviderCapabilities> {
@@ -388,6 +440,7 @@ class ClientImpl implements AIClient {
     if (id === undefined) {
       throw new InvalidConfigError("Provider ID is required for realtime connection", {});
     }
+    assertSafeExtensions(config.extensions, id);
     const adapter = await this.registry.getInstance(id);
     if (adapter.connectRealtime === undefined) {
       throw new UnsupportedOperationError(

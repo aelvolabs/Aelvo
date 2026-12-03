@@ -14,8 +14,10 @@ import {
   ModelUnavailableError,
   QuotaExhaustedError,
   RateLimitError,
+  ResourceExhaustedError,
   TimeoutError,
   UnsupportedModelError,
+  UnsupportedOperationError,
   classifyHttpFailure,
   unwrapNestedErrorInfo,
 } from "../../errors/sdk-error.js";
@@ -202,7 +204,18 @@ export function normalizeOpenAIApiError(params: {
   if (/content_filter|content_policy|safety/.test(combined)) {
     return new ContentFilterError(message, base);
   }
-  if (params.status === 404 || /model_not_found|does not exist/.test(combined)) {
+  if (/out of memory|cuda out of memory|requires more system memory|oom/i.test(combined)) {
+    return new ResourceExhaustedError(message, { ...base, retryable: false });
+  }
+  if (params.status === 404) {
+    if (params.isLocal && /404 page not found|unknown route|cannot post/i.test(combined)) {
+      return new UnsupportedOperationError(message, base);
+    }
+    return params.isLocal
+      ? new LocalModelUnavailableError(message, base)
+      : new UnsupportedModelError(message, base);
+  }
+  if (/model_not_found|does not exist/.test(combined)) {
     return params.isLocal
       ? new LocalModelUnavailableError(message, base)
       : new UnsupportedModelError(message, base);

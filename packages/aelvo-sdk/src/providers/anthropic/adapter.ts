@@ -78,7 +78,7 @@ function buildAnthropicRequestBody(
     body["stop_sequences"] = [...opts.stopSequences];
   }
 
-  if (opts?.reasoning !== undefined) {
+  if (opts?.reasoning !== undefined && opts.reasoning.enabled !== false) {
     if (caps.reasoning.support === "unsupported") {
       throw new UnsupportedCapabilityError(
         `Anthropic model "${modelId}" does not support extended thinking`,

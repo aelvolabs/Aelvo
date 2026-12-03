@@ -7,6 +7,11 @@ export type PrivacyPolicyMode = "standard" | "local-only" | "no-cache" | "no-rem
 export interface CacheKeyContext {
   readonly providerId: string;
   readonly endpointOrigin: string;
+  readonly endpointBasePath?: string;
+  readonly region?: string;
+  readonly project?: string;
+  readonly deployment?: string;
+  readonly apiVersion?: string;
   readonly modelId: string;
   readonly modelVersion?: string;
   readonly tenantScope?: string;
@@ -17,6 +22,7 @@ export interface CacheKeyContext {
 export interface ResponseCacheOptions {
   readonly enabled?: boolean;
   readonly maxEntries?: number;
+  readonly maxBytes?: number;
   readonly ttlMs?: number;
   readonly allowNonZeroTemperature?: boolean;
   readonly now?: () => number;
@@ -25,12 +31,19 @@ export interface ResponseCacheOptions {
 interface CacheEntry {
   readonly key: string;
   readonly response: InferenceResponse;
+  readonly bytes: number;
   readonly expiresAtMs: number;
 }
 
 function stableJson(value: unknown): string {
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
+  }
+  if (value instanceof Uint8Array) {
+    return `"u8:${Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("base64")}"`;
+  }
+  if (value instanceof Date) {
+    return `"date:${value.toISOString()}"`;
   }
   if (Array.isArray(value)) {
     return `[${value.map((v) => stableJson(v)).join(",")}]`;
@@ -43,10 +56,14 @@ function stableJson(value: unknown): string {
     .join(",")}}`;
 }
 
+function cloneResponse(response: InferenceResponse): InferenceResponse {
+  return structuredClone(response);
+}
+
 /**
  * Checks whether a request is eligible for exact-match response caching.
  * Rejects tool-bearing requests, private/no-cache requests, grounding requests,
- * audio/video inputs, and non-zero temperature (unless explicitly opted in).
+ * audio/video inputs, and non-zero or NaN temperature (unless explicitly opted in).
  */
 export function isCacheEligibleRequest(
   request: InferenceRequest,
@@ -63,12 +80,20 @@ export function isCacheEligibleRequest(
     return false;
   }
   const temp = request.options?.temperature;
-  if (temp !== undefined && temp > 0 && options.allowNonZeroTemperature !== true) {
-    return false;
+  if (temp !== undefined) {
+    if (!Number.isFinite(temp)) return false;
+    if (temp > 0 && options.allowNonZeroTemperature !== true) {
+      return false;
+    }
   }
   for (const msg of request.messages) {
     for (const part of msg.content) {
-      if (part.type === "audio" || part.type === "tool_call" || part.type === "tool_result") {
+      if (
+        part.type === "audio" ||
+        part.type === "video" ||
+        part.type === "tool_call" ||
+        part.type === "tool_result"
+      ) {
         return false;
       }
     }
@@ -77,9 +102,9 @@ export function isCacheEligibleRequest(
 }
 
 /**
- * Computes an opaque SHA-256 cache key isolating provider, endpoint, model,
- * modelVersion, tenant/credential scope, privacy policy, and canonical request fields.
- * Never exposes raw prompt text in the returned key.
+ * Computes an opaque SHA-256 cache key isolating tenant, credential, provider,
+ * endpoint, basePath, region, project, deployment, apiVersion, model, modelVersion,
+ * privacy policy, and canonical request fields. Never exposes raw prompt text.
  */
 export function buildResponseCacheKey(
   request: InferenceRequest,
@@ -88,6 +113,11 @@ export function buildResponseCacheKey(
   const payload = {
     providerId: context.providerId,
     endpointOrigin: context.endpointOrigin,
+    endpointBasePath: context.endpointBasePath ?? "",
+    region: context.region ?? "",
+    project: context.project ?? "",
+    deployment: context.deployment ?? "",
+    apiVersion: context.apiVersion ?? "",
     modelId: context.modelId,
     modelVersion: context.modelVersion ?? "",
     tenantScope: context.tenantScope ?? "default",
@@ -111,20 +141,24 @@ export function buildResponseCacheKey(
 }
 
 /**
- * Bounded TTL + capacity exact-response cache. Disabled by default.
- * Never marks cached responses as fresh remote inference.
+ * Bounded TTL + capacity + byte-size exact-response cache. Disabled by default.
+ * Deep-clones entries to prevent cross-caller mutation and never marks cached
+ * responses as fresh remote inference.
  */
 export class ResponseCache {
   readonly enabled: boolean;
   private readonly maxEntries: number;
+  private readonly maxBytes: number;
   private readonly ttlMs: number;
   private readonly allowNonZeroTemperature: boolean;
   private readonly now: () => number;
   private readonly entries = new Map<string, CacheEntry>();
+  private totalBytes = 0;
 
   constructor(options: ResponseCacheOptions = {}) {
     this.enabled = options.enabled ?? false;
     this.maxEntries = Math.max(1, options.maxEntries ?? 256);
+    this.maxBytes = Math.max(1024, options.maxBytes ?? 16 * 1024 * 1024);
     this.ttlMs = Math.max(100, options.ttlMs ?? 5 * 60_000);
     this.allowNonZeroTemperature = options.allowNonZeroTemperature ?? false;
     this.now = options.now ?? (() => Date.now());
@@ -134,7 +168,12 @@ export class ResponseCache {
     request: InferenceRequest,
     context: CacheKeyContext,
   ): { readonly hit: boolean; readonly key?: string; readonly response?: InferenceResponse } {
-    if (!this.enabled || !isCacheEligibleRequest(request, context, { allowNonZeroTemperature: this.allowNonZeroTemperature })) {
+    if (
+      !this.enabled ||
+      !isCacheEligibleRequest(request, context, {
+        allowNonZeroTemperature: this.allowNonZeroTemperature,
+      })
+    ) {
       return { hit: false };
     }
     const key = buildResponseCacheKey(request, context);
@@ -144,18 +183,19 @@ export class ResponseCache {
     }
     if (this.now() >= entry.expiresAtMs) {
       this.entries.delete(key);
+      this.totalBytes -= entry.bytes;
       return { hit: false, key };
     }
-    // Refresh LRU order
     this.entries.delete(key);
     this.entries.set(key, entry);
+    const cloned = cloneResponse(entry.response);
     return {
       hit: true,
       key,
       response: {
-        ...entry.response,
+        ...cloned,
         rawMetadata: {
-          ...entry.response.rawMetadata,
+          ...cloned.rawMetadata,
           cached: true,
           cacheKeyPrefix: key.slice(0, 12),
         },
@@ -168,27 +208,56 @@ export class ResponseCache {
     context: CacheKeyContext,
     response: InferenceResponse,
   ): void {
-    if (!this.enabled || !isCacheEligibleRequest(request, context, { allowNonZeroTemperature: this.allowNonZeroTemperature })) {
+    if (
+      !this.enabled ||
+      !isCacheEligibleRequest(request, context, {
+        allowNonZeroTemperature: this.allowNonZeroTemperature,
+      })
+    ) {
       return;
     }
+    const cloned = cloneResponse(response);
+    const bytes = Buffer.byteLength(JSON.stringify(cloned), "utf8");
+    if (bytes > this.maxBytes) return;
+
     const key = buildResponseCacheKey(request, context);
-    if (!this.entries.has(key) && this.entries.size >= this.maxEntries) {
-      const oldest = this.entries.keys().next().value;
-      if (oldest !== undefined) this.entries.delete(oldest);
+    const prev = this.entries.get(key);
+    if (prev !== undefined) {
+      this.entries.delete(key);
+      this.totalBytes -= prev.bytes;
     }
+
+    while (
+      this.entries.size >= this.maxEntries ||
+      this.totalBytes + bytes > this.maxBytes
+    ) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.entries.get(oldestKey);
+      this.entries.delete(oldestKey);
+      if (oldest !== undefined) this.totalBytes -= oldest.bytes;
+    }
+
     this.entries.set(key, {
       key,
-      response,
+      response: cloned,
+      bytes,
       expiresAtMs: this.now() + this.ttlMs,
     });
+    this.totalBytes += bytes;
   }
 
   clear(): void {
     this.entries.clear();
+    this.totalBytes = 0;
   }
 
   get size(): number {
     return this.entries.size;
+  }
+
+  get currentBytes(): number {
+    return this.totalBytes;
   }
 }
 
@@ -196,6 +265,7 @@ interface InFlightGroup<T> {
   readonly controller: AbortController;
   readonly promise: Promise<T>;
   waiterCount: number;
+  aborted: boolean;
 }
 
 /**
@@ -216,14 +286,30 @@ export class RequestCoalescer {
     }
 
     let group = this.inFlight.get(key) as InFlightGroup<T> | undefined;
-    if (group === undefined) {
+    if (group === undefined || group.aborted) {
       const controller = new AbortController();
+      const newGroup: InFlightGroup<T> = {
+        controller,
+        promise: Promise.resolve(undefined as T),
+        waiterCount: 0,
+        aborted: false,
+      };
       const promise = fn(controller.signal).finally(() => {
-        this.inFlight.delete(key);
+        if (this.inFlight.get(key) === newGroup) {
+          this.inFlight.delete(key);
+        }
       });
       void promise.catch(() => undefined);
-      group = { controller, promise, waiterCount: 0 };
+      group = { ...newGroup, promise };
+      // Keep reference identity consistent between inFlight map and finally check
+      (group as { promise: Promise<T> }).promise = promise;
       this.inFlight.set(key, group);
+      // Re-attach finally using exact `group` reference
+      void promise.finally(() => {
+        if (this.inFlight.get(key) === group) {
+          this.inFlight.delete(key);
+        }
+      });
     }
 
     group.waiterCount += 1;
@@ -244,6 +330,10 @@ export class RequestCoalescer {
               settled = true;
               group!.waiterCount -= 1;
               if (group!.waiterCount <= 0) {
+                group!.aborted = true;
+                if (this.inFlight.get(key) === group) {
+                  this.inFlight.delete(key);
+                }
                 group!.controller.abort(consumerSignal.reason);
               }
               cleanup();
@@ -251,6 +341,10 @@ export class RequestCoalescer {
             };
 
       if (consumerSignal !== undefined && onAbort !== undefined) {
+        if (consumerSignal.aborted) {
+          onAbort();
+          return;
+        }
         consumerSignal.addEventListener("abort", onAbort, { once: true });
       }
 

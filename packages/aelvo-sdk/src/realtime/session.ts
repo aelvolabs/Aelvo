@@ -352,11 +352,22 @@ export class ManagedRealtimeSession implements RealtimeSessionBoundary {
   }
 
   async interrupt(): Promise<RealtimeInterruptionResult> {
-    if (this.closed || this.connState === "failed") {
-      throw new InvalidRequestError("Cannot interrupt a closed or failed realtime session", {
-        providerId: this.driver.providerId,
-        stage: "validation",
-      });
+    if (
+      this.closed ||
+      this.closing ||
+      this.connState === "idle" ||
+      this.connState === "connecting" ||
+      this.connState === "setting_up" ||
+      this.connState === "reconnecting" ||
+      this.connState === "failed"
+    ) {
+      throw new InvalidRequestError(
+        `Cannot interrupt realtime session in state "${this.connState}"`,
+        {
+          providerId: this.driver.providerId,
+          stage: "validation",
+        },
+      );
     }
     const previousGen = this.currentGenId;
     const nextGen = `gen_${randomUUID()}`;
@@ -676,8 +687,13 @@ export class ManagedRealtimeSession implements RealtimeSessionBoundary {
     });
 
     this.startSetupTimer(generation);
-    const setupPayload = this.driver.encodeSetup(this.config, handle);
-    await conn.send(setupPayload);
+    try {
+      const setupPayload = this.driver.encodeSetup(this.config, handle);
+      await conn.send(setupPayload);
+    } catch (err) {
+      this.teardownCurrentConnection(this.driver.classifyError(err));
+      throw err;
+    }
 
     void this.consumeFrames(conn, generation);
   }
@@ -704,6 +720,7 @@ export class ManagedRealtimeSession implements RealtimeSessionBoundary {
         }
 
         for (const evt of decoded.events) {
+          if (generation !== this.connGeneration || this.closed || this.closing) break;
           this.handleDecodedEvent(evt, generation);
         }
       }
@@ -803,7 +820,7 @@ export class ManagedRealtimeSession implements RealtimeSessionBoundary {
         this.emitEvent(event);
         return;
       case "response_done": {
-        if (event.generationId !== this.currentGenId) {
+        if (event.generationId !== this.currentGenId && event.status !== "cancelled") {
           return;
         }
         if (event.responseId === undefined || event.responseId === this.activeResponseId) {
@@ -888,10 +905,11 @@ export class ManagedRealtimeSession implements RealtimeSessionBoundary {
   private handleConnectionFailure(rawError: unknown): void {
     if (this.expectedClose || this.closing || this.closed) return;
     if (this.recovering && !this.awaitingReconnectSetup) return;
+    const wasInitialConnecting = !this.setupComplete && this.connGeneration <= 1;
     const classified = this.driver.classifyError(rawError);
     this.teardownCurrentConnection(classified);
 
-    if (this.awaitingReconnectSetup || (!this.setupComplete && this.connGeneration <= 1)) {
+    if (this.awaitingReconnectSetup || wasInitialConnecting) {
       // Initial start() or executeReconnect() awaits setupDeferred; let it handle the rejection cleanly
       return;
     }
@@ -985,7 +1003,7 @@ export class ManagedRealtimeSession implements RealtimeSessionBoundary {
   }
 
   private teardownCurrentConnection(reason: Error): void {
-    this.clearSetupTimer();
+    this.clearTimers();
     this.connGeneration += 1;
     this.connectionAbort?.abort(reason);
     this.connectionAbort = undefined;

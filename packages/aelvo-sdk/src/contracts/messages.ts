@@ -33,6 +33,7 @@ export type MediaSource =
 export interface TextPart {
   readonly type: "text";
   readonly text: string;
+  readonly providerMetadata?: Readonly<Record<string, unknown>>;
 }
 
 export interface ImagePart {

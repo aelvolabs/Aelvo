@@ -22,7 +22,7 @@ import {
 } from "../openai/chat/client.js";
 import { streamOpenAIChatCompletion } from "../openai/chat/streaming.js";
 import { executeOpenAIEmbeddings } from "../openai/embeddings.js";
-import { LocalConcurrencyLimiter, type LocalConcurrencyOptions } from "../local/limiter.js";
+import { getSharedLocalConcurrencyLimiter, type LocalConcurrencyOptions } from "../local/limiter.js";
 import { getCompatibleProfileCapabilities } from "./capabilities.js";
 import {
   COMPATIBLE_PROFILES,
@@ -88,9 +88,9 @@ export function createCompatibleAdapter(
         })());
 
       const isLocalEndpoint =
-        baseProfile.isLocal ||
         resolvedEndpoint.trustKind === "explicit_local_http" ||
-        resolvedEndpoint.trustKind === "explicit_trusted_http";
+        resolvedEndpoint.trustKind === "explicit_trusted_http" ||
+        (baseProfile.isLocal && resolvedEndpoint.trustKind !== "cloud_https");
 
       const effectiveProfile: CompatibleProviderProfile = {
         ...baseProfile,
@@ -98,7 +98,7 @@ export function createCompatibleAdapter(
         isLocal: isLocalEndpoint,
       };
       const localLimiter = isLocalEndpoint
-        ? new LocalConcurrencyLimiter(options.concurrency)
+        ? getSharedLocalConcurrencyLimiter(resolvedEndpoint.origin, options.concurrency)
         : undefined;
 
       const query: Record<string, string> = {};

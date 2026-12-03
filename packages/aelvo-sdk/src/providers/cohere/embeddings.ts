@@ -31,6 +31,15 @@ export async function executeCohereEmbeddings(params: {
       stage: "validation",
     });
   }
+  if (
+    params.request.dimensions !== undefined &&
+    (!Number.isInteger(params.request.dimensions) || params.request.dimensions <= 0)
+  ) {
+    throw new InvalidRequestError("EmbeddingRequest.dimensions must be a positive integer", {
+      providerId: "cohere",
+      stage: "validation",
+    });
+  }
   const modelId =
     typeof params.request.model === "string" ? params.request.model : params.request.model.modelId;
 
@@ -125,6 +134,15 @@ export async function executeCohereRerank(params: {
       stage: "validation",
     });
   }
+  if (
+    params.request.topN !== undefined &&
+    (!Number.isInteger(params.request.topN) || params.request.topN <= 0)
+  ) {
+    throw new InvalidRequestError("RerankRequest.topN must be a positive integer", {
+      providerId: "cohere",
+      stage: "validation",
+    });
+  }
 
   const modelId =
     typeof params.request.model === "string" ? params.request.model : params.request.model.modelId;
@@ -162,19 +180,22 @@ export async function executeCohereRerank(params: {
       });
     }
 
+    const seenIndices = new Set<number>();
     const results = rawResults.map((r) => {
       if (
         !Number.isInteger(r.index) ||
         r.index < 0 ||
         r.index >= params.request.documents.length ||
+        seenIndices.has(r.index) ||
         typeof r.relevance_score !== "number" ||
         !Number.isFinite(r.relevance_score)
       ) {
-        throw new InvalidProtocolResponseError("Cohere /rerank returned invalid result index or score", {
+        throw new InvalidProtocolResponseError("Cohere /rerank returned invalid or duplicate result index/score", {
           providerId: "cohere",
           stage: "response",
         });
       }
+      seenIndices.add(r.index);
       return {
         index: r.index,
         relevanceScore: r.relevance_score,

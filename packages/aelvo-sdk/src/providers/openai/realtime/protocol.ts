@@ -670,9 +670,13 @@ export function normalizeOpenAIRealtimeServerMessage(
           context.state.emittedToolCallIds.delete(callId);
           return events;
         }
+        const pending = context.state.pendingToolArgs.get(callId);
         context.state.pendingToolArgs.delete(callId);
-        const name = typeof item["name"] === "string" ? item["name"] : "";
-        const rawArgs = typeof item["arguments"] === "string" ? item["arguments"] : "";
+        const name = typeof item["name"] === "string" ? item["name"] : (pending?.name ?? "");
+        const rawArgs =
+          typeof item["arguments"] === "string"
+            ? item["arguments"]
+            : (pending?.chunks.join("") ?? "");
         if (name.length > 0) {
           const call = parseFunctionCallArguments(rawArgs, callId, name, providerId);
           events.push({
@@ -686,6 +690,8 @@ export function normalizeOpenAIRealtimeServerMessage(
     }
 
     case "response.done": {
+      context.state.pendingToolArgs.clear();
+      context.state.emittedToolCallIds.clear();
       const resp = msg["response"] as Record<string, unknown> | undefined;
       const responseId = typeof resp?.["id"] === "string" ? resp["id"] : undefined;
       const rawStatus = typeof resp?.["status"] === "string" ? resp["status"] : "completed";

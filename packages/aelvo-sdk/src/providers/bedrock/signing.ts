@@ -110,7 +110,9 @@ export function signAwsSigV4Request(params: AwsSigV4SignParams): Readonly<Record
   return {
     "x-amz-date": amzDate,
     "x-amz-content-sha256": payloadHash,
-    ...(params.sessionToken === undefined ? {} : { "x-amz-security-token": params.sessionToken }),
+    ...(params.sessionToken !== undefined && params.sessionToken.length > 0
+      ? { "x-amz-security-token": params.sessionToken }
+      : {}),
     authorization,
   };
 }

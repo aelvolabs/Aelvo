@@ -207,7 +207,12 @@ export function buildBedrockConverseRequestBody(
           );
         }
       }
-      messages.push({ role: "user", content: blocks });
+      const prev = messages[messages.length - 1];
+      if (prev !== undefined && prev.role === "user" && Array.isArray(prev.content)) {
+        (prev.content as Array<Record<string, unknown>>).push(...blocks);
+      } else {
+        messages.push({ role: "user", content: blocks });
+      }
       continue;
     }
 

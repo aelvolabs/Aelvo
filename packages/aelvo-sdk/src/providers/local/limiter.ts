@@ -172,7 +172,41 @@ export class LocalConcurrencyLimiter {
       abort(reason?: string): void {
         localAbort.abort(reason);
         innerStream?.abort(reason);
+        rejectResponse(
+          new CancellationError(reason ?? "Local stream aborted by caller", {
+            providerId,
+            stage: "stream_parse",
+          }),
+        );
       },
     };
   }
+}
+
+const SHARED_ENDPOINT_LIMITERS = new Map<string, LocalConcurrencyLimiter>();
+
+/**
+ * Returns a shared LocalConcurrencyLimiter keyed by normalized endpoint origin so
+ * multiple clients or adapters targeting the same local server share admission limits.
+ */
+export function getSharedLocalConcurrencyLimiter(
+  endpointOrigin: string,
+  options?: LocalConcurrencyOptions,
+): LocalConcurrencyLimiter {
+  if (options !== undefined) {
+    // Explicit per-adapter concurrency config creates or updates scoped limiter
+    const key = `${endpointOrigin}\u0000${options.maxConcurrent ?? 2}\u0000${options.maxQueueSize ?? 16}`;
+    let limiter = SHARED_ENDPOINT_LIMITERS.get(key);
+    if (limiter === undefined) {
+      limiter = new LocalConcurrencyLimiter(options);
+      SHARED_ENDPOINT_LIMITERS.set(key, limiter);
+    }
+    return limiter;
+  }
+  let limiter = SHARED_ENDPOINT_LIMITERS.get(endpointOrigin);
+  if (limiter === undefined) {
+    limiter = new LocalConcurrencyLimiter();
+    SHARED_ENDPOINT_LIMITERS.set(endpointOrigin, limiter);
+  }
+  return limiter;
 }

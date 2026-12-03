@@ -108,6 +108,12 @@ export class ProviderRegistry {
     for (const entry of this.entries.values()) {
       if (entry.resolvedInstance?.close !== undefined) {
         closers.push(Promise.resolve(entry.resolvedInstance.close()));
+      } else if (entry.instancePromise !== undefined) {
+        closers.push(
+          entry.instancePromise
+            .then((inst) => (inst.close !== undefined ? Promise.resolve(inst.close()) : undefined))
+            .catch(() => undefined),
+        );
       }
       entry.resolvedInstance = undefined;
       entry.instancePromise = undefined;

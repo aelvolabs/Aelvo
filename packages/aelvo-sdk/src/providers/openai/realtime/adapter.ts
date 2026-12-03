@@ -255,7 +255,13 @@ class OpenAIRealtimeDriver implements RealtimeProtocolDriver {
   }
 
   classifyError(error: unknown): AelvoSdkError {
-    if (error instanceof AelvoSdkError) return error;
+    if (error instanceof AelvoSdkError) {
+      const code = typeof error.details["code"] === "number" ? error.details["code"] : undefined;
+      if (code === 1008 || code === 4001 || code === 4003) {
+        return this.classifyClose(code, String(error.details["reason"] ?? error.message));
+      }
+      return error;
+    }
     const message = error instanceof Error ? error.message : String(error);
     return new ConnectionError(redactSecrets(message, this.latestSecrets), {
       providerId: this.providerId,

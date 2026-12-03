@@ -259,19 +259,29 @@ export function createVertexAdapter(options: VertexAdapterOptions): ProviderAdap
             action: "countTokens",
             publisher,
           });
-          const { secrets } = await resolveHeaders("generate");
+          const executeOnce = async (forceRefresh: boolean): Promise<GoogleTokenCountResult> => {
+            const { secrets } = await resolveHeaders("generate", forceRefresh);
+            try {
+              return await executeGoogleCountTokens({
+                providerId: context.providerId,
+                path,
+                request,
+                endpoint,
+                http: context.http,
+                resolveHeaders: () => resolveHeaders("generate", forceRefresh),
+                ...(context.telemetry === undefined ? {} : { telemetry: context.telemetry }),
+              });
+            } catch (err) {
+              return reclassifyIfHttp(err, secrets);
+            }
+          };
           try {
-            return await executeGoogleCountTokens({
-              providerId: context.providerId,
-              path,
-              request,
-              endpoint,
-              http: context.http,
-              resolveHeaders: () => resolveHeaders("generate"),
-              ...(context.telemetry === undefined ? {} : { telemetry: context.telemetry }),
-            });
+            return await executeOnce(false);
           } catch (err) {
-            return reclassifyIfHttp(err, secrets);
+            if (err instanceof AuthenticationError) {
+              return await executeOnce(true);
+            }
+            throw err;
           }
         },
       };

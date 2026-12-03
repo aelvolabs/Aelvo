@@ -236,10 +236,10 @@ export function extractPartsFromCandidate(
   let text = "";
 
   for (const part of rawParts) {
-    if (part.thought === true && typeof part.text === "string") {
+    if (part.thought === true) {
       parts.push({
         type: "thinking",
-        text: part.text,
+        text: typeof part.text === "string" ? part.text : "",
         ...(part.thoughtSignature === undefined ? {} : { signature: part.thoughtSignature }),
       });
       continue;
@@ -247,7 +247,13 @@ export function extractPartsFromCandidate(
 
     if (typeof part.text === "string") {
       text += part.text;
-      parts.push({ type: "text", text: part.text });
+      parts.push({
+        type: "text",
+        text: part.text,
+        ...(part.thoughtSignature === undefined
+          ? {}
+          : { providerMetadata: { thoughtSignature: part.thoughtSignature } }),
+      });
     }
 
     if (part.functionCall !== undefined) {

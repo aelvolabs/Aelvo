@@ -1,15 +1,17 @@
 import { inspect } from "node:util";
+import type WsWebSocket from "ws";
 import type { RealtimeConnectionState } from "../contracts/realtime.js";
 import {
   CancellationError,
+  ConnectionError,
   InvalidConfigError,
   InvalidProtocolResponseError,
-  ConnectionError,
   ResourceExhaustedError,
   TimeoutError,
 } from "../errors/sdk-error.js";
 import { redactSecrets } from "../errors/redaction.js";
 import { BoundedAsyncQueue } from "../streaming/bounded-queue.js";
+import { isLoopbackHostname } from "./endpoint.js";
 import type {
   RealtimeConnection,
   RealtimeConnectOptions,
@@ -21,15 +23,13 @@ import type {
 export const DEFAULT_WS_CONNECT_TIMEOUT_MS = 15_000;
 export const DEFAULT_WS_MAX_INBOUND_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_WS_MAX_SEND_QUEUE_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_WS_MAX_SEND_QUEUE_ITEMS = 512;
 export const DEFAULT_WS_MAX_EVENT_QUEUE_ITEMS = 1024;
-
-function isLoopbackHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
-  return lower === "localhost" || lower === "127.0.0.1" || lower === "::1" || lower === "[::1]";
-}
 
 function redactUrlSecrets(url: URL, extraSecrets: readonly string[] = []): string {
   const safe = new URL(url.toString());
+  if (safe.username) safe.username = "[REDACTED]";
+  if (safe.password) safe.password = "[REDACTED]";
   for (const param of ["key", "access_token", "token", "api_key"]) {
     if (safe.searchParams.has(param)) {
       safe.searchParams.set(param, "[REDACTED]");
@@ -42,78 +42,68 @@ function payloadByteLength(payload: RealtimePayload): number {
   return typeof payload === "string" ? Buffer.byteLength(payload, "utf8") : payload.byteLength;
 }
 
-async function normalizeMessageData(
-  raw: unknown,
-  maxBytes: number,
-): Promise<{ readonly type: "text"; readonly data: string } | { readonly type: "binary"; readonly data: Uint8Array }> {
-  if (typeof raw === "string") {
-    const byteLen = Buffer.byteLength(raw, "utf8");
-    if (byteLen > maxBytes) {
-      throw new InvalidProtocolResponseError(
-        `Inbound WebSocket text frame (${byteLen} bytes) exceeds maxInboundMessageBytes (${maxBytes})`,
-        { stage: "stream_parse", details: { byteLen, maxBytes } },
-      );
-    }
-    return { type: "text", data: raw };
+function truncateUtf8Bytes(str: string, maxBytes: number): string {
+  if (Buffer.byteLength(str, "utf8") <= maxBytes) return str;
+  let out = "";
+  let used = 0;
+  for (const ch of str) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (used + chBytes > maxBytes) break;
+    out += ch;
+    used += chBytes;
   }
-  if (raw instanceof ArrayBuffer) {
-    if (raw.byteLength > maxBytes) {
-      throw new InvalidProtocolResponseError(
-        `Inbound WebSocket binary frame (${raw.byteLength} bytes) exceeds maxInboundMessageBytes (${maxBytes})`,
-        { stage: "stream_parse", details: { byteLen: raw.byteLength, maxBytes } },
-      );
-    }
-    return { type: "binary", data: new Uint8Array(raw) };
-  }
-  if (ArrayBuffer.isView(raw)) {
-    if (raw.byteLength > maxBytes) {
-      throw new InvalidProtocolResponseError(
-        `Inbound WebSocket binary frame (${raw.byteLength} bytes) exceeds maxInboundMessageBytes (${maxBytes})`,
-        { stage: "stream_parse", details: { byteLen: raw.byteLength, maxBytes } },
-      );
-    }
-    return {
-      type: "binary",
-      data: new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength),
-    };
-  }
-  if (typeof Blob !== "undefined" && raw instanceof Blob) {
-    if (raw.size > maxBytes) {
-      throw new InvalidProtocolResponseError(
-        `Inbound WebSocket Blob frame (${raw.size} bytes) exceeds maxInboundMessageBytes (${maxBytes})`,
-        { stage: "stream_parse", details: { byteLen: raw.size, maxBytes } },
-      );
-    }
-    const buf = new Uint8Array(await raw.arrayBuffer());
-    return { type: "binary", data: buf };
-  }
-  throw new InvalidProtocolResponseError("Unsupported WebSocket frame payload type", {
-    stage: "stream_parse",
-  });
+  return out;
 }
 
-export interface WebSocketTransportOptions {
-  readonly allowInsecureLocalWs?: boolean;
-  readonly defaultConnectTimeoutMs?: number;
-  readonly defaultMaxInboundMessageBytes?: number;
-  readonly defaultMaxSendQueueBytes?: number;
-  readonly defaultMaxEventQueueItems?: number;
+function normalizeWsMessage(
+  data: Buffer | ArrayBuffer | Buffer[],
+  isBinary: boolean,
+  maxInboundBytes: number,
+): RealtimeTransportFrame {
+  let buf: Buffer;
+  if (Buffer.isBuffer(data)) {
+    buf = data;
+  } else if (Array.isArray(data)) {
+    buf = Buffer.concat(data);
+  } else {
+    buf = Buffer.from(data);
+  }
+
+  if (buf.byteLength > maxInboundBytes) {
+    throw new InvalidProtocolResponseError(
+      `WebSocket message (${buf.byteLength} bytes) exceeds maxInboundMessageBytes (${maxInboundBytes})`,
+      { stage: "stream_parse", details: { bytes: buf.byteLength, maxInboundBytes } },
+    );
+  }
+
+  if (!isBinary) {
+    return { type: "text", data: buf.toString("utf8") };
+  }
+  return {
+    type: "binary",
+    data: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+  };
 }
 
 class NodeWebSocketConnection implements RealtimeConnection {
-  private currentState: RealtimeConnectionState = "connected";
-  private readonly socket: WebSocket;
-  private readonly queue: BoundedAsyncQueue<RealtimeTransportFrame>;
+  private readonly socket: WsWebSocket;
   private readonly maxInboundBytes: number;
   private readonly maxSendQueueBytes: number;
+  private readonly maxSendQueueItems: number;
   private readonly extraSecrets: readonly string[];
+  private readonly queue: BoundedAsyncQueue<RealtimeTransportFrame>;
   private readonly cleanups: Array<() => void> = [];
+  private currentState: RealtimeConnectionState = "connected";
   private closed = false;
+  private pendingSendItems = 0;
+  private closeCode: number | undefined;
+  private closeReason: string | undefined;
 
   constructor(params: {
-    readonly socket: WebSocket;
+    readonly socket: WsWebSocket;
     readonly maxInboundBytes: number;
     readonly maxSendQueueBytes: number;
+    readonly maxSendQueueItems: number;
     readonly maxEventQueueItems: number;
     readonly extraSecrets: readonly string[];
     readonly signal?: AbortSignal;
@@ -121,66 +111,73 @@ class NodeWebSocketConnection implements RealtimeConnection {
     this.socket = params.socket;
     this.maxInboundBytes = params.maxInboundBytes;
     this.maxSendQueueBytes = params.maxSendQueueBytes;
+    this.maxSendQueueItems = params.maxSendQueueItems;
     this.extraSecrets = params.extraSecrets;
     this.queue = new BoundedAsyncQueue<RealtimeTransportFrame>(params.maxEventQueueItems, () => {
-      this.cleanup();
+      void this.close(1000, "Consumer closed");
     });
 
-    const onMessage = (event: MessageEvent): void => {
+    const onMessage = (data: Buffer | ArrayBuffer | Buffer[], isBinary: boolean): void => {
       if (this.closed) return;
-      void normalizeMessageData(event.data, this.maxInboundBytes)
-        .then((frame) => {
-          if (this.closed) return;
-          try {
-            this.queue.push(frame);
-          } catch (err) {
-            const error = err instanceof Error ? err : new Error(String(err));
-            this.queue.push({ type: "error", error });
-            void this.close(1008, "Inbound queue overflow");
-          }
-        })
-        .catch((err: unknown) => {
-          if (this.closed) return;
-          const error =
-            err instanceof Error
-              ? err
-              : new InvalidProtocolResponseError(redactSecrets(String(err), this.extraSecrets), {
-                  stage: "stream_parse",
-                });
-          try {
-            this.queue.push({ type: "error", error });
-          } catch {
-            // Queue already full or ended
-          }
-          void this.close(1009, "Message too big");
-        });
-    };
-
-    const onError = (event: Event): void => {
-      if (this.closed) return;
-      const errObj = (event as unknown as { error?: unknown; message?: string }).error;
-      const msg =
-        errObj instanceof Error
-          ? errObj.message
-          : (event as unknown as { message?: string }).message ?? "WebSocket transport error";
-      const safeMsg = redactSecrets(msg, this.extraSecrets);
+      let frame: RealtimeTransportFrame;
       try {
-        this.queue.push({
-          type: "error",
-          error: new ConnectionError(safeMsg, { stage: "connect", retryable: true, cause: errObj }),
-        });
-      } catch {
-        // Queue full or ended
+        frame = normalizeWsMessage(data, isBinary, this.maxInboundBytes);
+      } catch (err) {
+        const error =
+          err instanceof Error
+            ? err
+            : new InvalidProtocolResponseError(redactSecrets(String(err), this.extraSecrets), {
+                stage: "stream_parse",
+                extraSecrets: this.extraSecrets,
+              });
+        this.queue.end(error);
+        void this.close(1009, "Message too big");
+        return;
+      }
+
+      try {
+        this.queue.push(frame);
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.queue.end(error);
+        void this.close(1008, "Inbound queue overflow");
       }
     };
 
-    const onClose = (event: CloseEvent): void => {
+    const onError = (err: Error): void => {
+      if (this.closed) return;
+      const rawMsg = err.message || "WebSocket transport error";
+      const safeMsg = redactSecrets(rawMsg, this.extraSecrets);
+      const mappedError = /max payload size exceeded/i.test(rawMsg)
+        ? new InvalidProtocolResponseError(
+            `WebSocket message exceeds maxInboundMessageBytes (${this.maxInboundBytes})`,
+            { stage: "stream_parse", details: { maxInboundBytes: this.maxInboundBytes }, cause: err, extraSecrets: this.extraSecrets },
+          )
+        : new ConnectionError(safeMsg, {
+            stage: "connect",
+            retryable: true,
+            cause: err,
+            extraSecrets: this.extraSecrets,
+          });
+      try {
+        this.queue.push({ type: "error", error: mappedError });
+      } catch {
+        // Queue full or ended
+      }
+      if (mappedError instanceof InvalidProtocolResponseError) {
+        void this.close(1009, "Message too big");
+      }
+    };
+
+    const onClose = (code: number, reasonBuf: Buffer): void => {
       if (this.closed) return;
       this.closed = true;
       this.currentState = "closed";
-      const safeReason = redactSecrets(event.reason || "", this.extraSecrets);
+      const safeReason = redactSecrets(reasonBuf.toString("utf8"), this.extraSecrets);
+      this.closeCode = code;
+      this.closeReason = safeReason;
       try {
-        this.queue.push({ type: "close", code: event.code, reason: safeReason });
+        this.queue.push({ type: "close", code, reason: safeReason });
       } catch {
         // Queue full or ended
       }
@@ -188,13 +185,13 @@ class NodeWebSocketConnection implements RealtimeConnection {
       this.cleanup();
     };
 
-    this.socket.addEventListener("message", onMessage);
-    this.socket.addEventListener("error", onError);
-    this.socket.addEventListener("close", onClose);
+    this.socket.on("message", onMessage);
+    this.socket.on("error", onError);
+    this.socket.on("close", onClose);
     this.cleanups.push(() => {
-      this.socket.removeEventListener("message", onMessage);
-      this.socket.removeEventListener("error", onError);
-      this.socket.removeEventListener("close", onClose);
+      this.socket.off("message", onMessage);
+      this.socket.off("error", onError);
+      this.socket.off("close", onClose);
     });
 
     if (params.signal !== undefined) {
@@ -219,11 +216,32 @@ class NodeWebSocketConnection implements RealtimeConnection {
   }
 
   async send(payload: RealtimePayload): Promise<void> {
-    if (this.closed || this.socket.readyState !== WebSocket.OPEN) {
-      throw new ConnectionError("WebSocket connection is not open", {
-        stage: "request",
-        retryable: true,
-      });
+    if (this.closed || this.socket.readyState !== 1 /* OPEN */) {
+      if (this.closeCode === undefined && this.socket.readyState === 2 /* CLOSING */) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            this.socket.off("close", onCloseOnce);
+            resolve();
+          }, 50);
+          const onCloseOnce = (): void => {
+            clearTimeout(timer);
+            resolve();
+          };
+          this.socket.once("close", onCloseOnce);
+        });
+      }
+      throw new ConnectionError(
+        this.closeCode !== undefined
+          ? `WebSocket connection closed (${this.closeCode}${this.closeReason ? `: ${this.closeReason}` : ""})`
+          : "WebSocket connection is not open",
+        {
+          stage: "request",
+          retryable: this.closeCode !== 1008 && this.closeCode !== 1007,
+          ...(this.closeCode === undefined
+            ? {}
+            : { details: { code: this.closeCode, ...(this.closeReason ? { reason: this.closeReason } : {}) } }),
+        },
+      );
     }
     const byteLen = payloadByteLength(payload);
     if (this.socket.bufferedAmount + byteLen > this.maxSendQueueBytes) {
@@ -236,13 +254,35 @@ class NodeWebSocketConnection implements RealtimeConnection {
         },
       );
     }
-    try {
-      this.socket.send(payload);
-    } catch (err) {
-      throw new ConnectionError(
-        `WebSocket send failed: ${redactSecrets(err instanceof Error ? err.message : String(err), this.extraSecrets)}`,
-        { stage: "request", retryable: true, cause: err },
+    if (this.pendingSendItems >= this.maxSendQueueItems) {
+      throw new ResourceExhaustedError(
+        `WebSocket pending send items (${this.pendingSendItems}) exceeds maxSendQueueItems (${this.maxSendQueueItems})`,
+        {
+          stage: "request",
+          retryable: false,
+          details: { pendingSendItems: this.pendingSendItems, maxSendQueueItems: this.maxSendQueueItems },
+        },
       );
+    }
+
+    this.pendingSendItems += 1;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        this.socket.send(payload, (err) => {
+          if (err !== undefined && err !== null) {
+            reject(
+              new ConnectionError(
+                `WebSocket send failed: ${redactSecrets(err.message, this.extraSecrets)}`,
+                { stage: "request", retryable: true, cause: err, extraSecrets: this.extraSecrets },
+              ),
+            );
+          } else {
+            resolve();
+          }
+        });
+      });
+    } finally {
+      this.pendingSendItems = Math.max(0, this.pendingSendItems - 1);
     }
   }
 
@@ -251,14 +291,15 @@ class NodeWebSocketConnection implements RealtimeConnection {
     this.closed = true;
     this.currentState = "closing";
     try {
-      if (
-        this.socket.readyState === WebSocket.OPEN ||
-        this.socket.readyState === WebSocket.CONNECTING
-      ) {
-        this.socket.close(code, reason.slice(0, 120));
+      if (this.socket.readyState === 0 /* CONNECTING */ || this.socket.readyState === 1 /* OPEN */) {
+        this.socket.close(code, truncateUtf8Bytes(reason, 123));
       }
     } catch {
-      // Idempotent close
+      try {
+        this.socket.terminate();
+      } catch {
+        // Ignore
+      }
     }
     this.currentState = "closed";
     this.queue.end();
@@ -269,21 +310,32 @@ class NodeWebSocketConnection implements RealtimeConnection {
     return this.queue;
   }
 
-  [inspect.custom](): string {
-    return `NodeWebSocketConnection(state=${this.currentState}, bufferedBytes=${this.bufferedBytes})`;
-  }
-
   private cleanup(): void {
     for (const fn of this.cleanups.splice(0)) {
-      try {
-        fn();
-      } catch {
-        // Ignore cleanup errors
-      }
+      fn();
     }
+  }
+
+  [inspect.custom](): string {
+    return `NodeWebSocketConnection(state=${this.currentState})`;
   }
 }
 
+export interface WebSocketTransportOptions {
+  readonly allowInsecureLocalWs?: boolean;
+  readonly defaultConnectTimeoutMs?: number;
+  readonly defaultMaxInboundMessageBytes?: number;
+  readonly defaultMaxSendQueueBytes?: number;
+  readonly defaultMaxSendQueueItems?: number;
+  readonly defaultMaxEventQueueItems?: number;
+}
+
+/**
+ * Node WebSocket transport backed by `ws` with transport-level `maxPayload`
+ * frame enforcement, `perMessageDeflate: false` compression-bomb protection,
+ * redirect rejection (`followRedirects: false`), bounded send/event queues,
+ * and URL/error secret redaction.
+ */
 export class WebSocketRealtimeTransport implements RealtimeTransport {
   private readonly options: WebSocketTransportOptions;
 
@@ -292,8 +344,14 @@ export class WebSocketRealtimeTransport implements RealtimeTransport {
   }
 
   async connect(options: RealtimeConnectOptions): Promise<RealtimeConnection> {
+    if (options.url.username || options.url.password) {
+      throw new InvalidConfigError("WebSocket URL must not contain embedded credentials", {
+        stage: "connect",
+      });
+    }
+
     const scheme = options.url.protocol.toLowerCase();
-    const isLocal = isLoopbackHost(options.url.hostname);
+    const isLocal = isLoopbackHostname(options.url.hostname);
     if (scheme !== "wss:") {
       if (scheme === "ws:" && isLocal && this.options.allowInsecureLocalWs !== false) {
         // Loopback ws:// allowed for local servers and deterministic tests
@@ -305,17 +363,12 @@ export class WebSocketRealtimeTransport implements RealtimeTransport {
       }
     }
 
-    if (typeof globalThis.WebSocket !== "function") {
-      throw new InvalidConfigError("Global WebSocket API is unavailable in this Node.js runtime", {
-        stage: "connect",
-      });
-    }
-
     if (options.signal?.aborted) {
       throw new CancellationError("WebSocket connection aborted before dial", { stage: "connect" });
     }
 
-    const connectTimeoutMs = options.connectTimeoutMs ?? this.options.defaultConnectTimeoutMs ?? DEFAULT_WS_CONNECT_TIMEOUT_MS;
+    const connectTimeoutMs =
+      options.connectTimeoutMs ?? this.options.defaultConnectTimeoutMs ?? DEFAULT_WS_CONNECT_TIMEOUT_MS;
     const maxInboundBytes =
       options.maxInboundMessageBytes ??
       this.options.defaultMaxInboundMessageBytes ??
@@ -324,28 +377,34 @@ export class WebSocketRealtimeTransport implements RealtimeTransport {
       options.maxSendQueueBytes ??
       this.options.defaultMaxSendQueueBytes ??
       DEFAULT_WS_MAX_SEND_QUEUE_BYTES;
+    const maxSendQueueItems =
+      options.maxSendQueueItems ??
+      this.options.defaultMaxSendQueueItems ??
+      DEFAULT_WS_MAX_SEND_QUEUE_ITEMS;
     const maxEventQueueItems =
       options.maxEventQueueItems ??
       this.options.defaultMaxEventQueueItems ??
       DEFAULT_WS_MAX_EVENT_QUEUE_ITEMS;
     const extraSecrets = options.extraSecrets ?? [];
 
-    const wsInit: { protocols?: string[]; headers?: Readonly<Record<string, string>> } = {};
-    if (options.protocols !== undefined && options.protocols.length > 0) {
-      wsInit.protocols = [...options.protocols];
-    }
-    if (options.headers !== undefined && Object.keys(options.headers).length > 0) {
-      wsInit.headers = options.headers;
-    }
+    const { default: WsWebSocketCtor } = await import("ws");
+
+    const wsOptions = {
+      maxPayload: maxInboundBytes,
+      perMessageDeflate: false,
+      followRedirects: false,
+      ...(connectTimeoutMs > 0 && Number.isFinite(connectTimeoutMs)
+        ? { handshakeTimeout: connectTimeoutMs }
+        : {}),
+      ...(options.headers !== undefined && Object.keys(options.headers).length > 0
+        ? { headers: options.headers }
+        : {}),
+    };
 
     const socket =
-      Object.keys(wsInit).length > 0
-        ? new globalThis.WebSocket(
-            options.url.toString(),
-            wsInit as unknown as string | string[],
-          )
-        : new globalThis.WebSocket(options.url.toString());
-    socket.binaryType = "arraybuffer";
+      options.protocols !== undefined && options.protocols.length > 0
+        ? new WsWebSocketCtor(options.url.toString(), [...options.protocols], wsOptions)
+        : new WsWebSocketCtor(options.url.toString(), wsOptions);
 
     return await new Promise<RealtimeConnection>((resolve, reject) => {
       let settled = false;
@@ -356,9 +415,9 @@ export class WebSocketRealtimeTransport implements RealtimeTransport {
           clearTimeout(timer);
           timer = undefined;
         }
-        socket.removeEventListener("open", onOpen);
-        socket.removeEventListener("error", onError);
-        socket.removeEventListener("close", onClose);
+        socket.off("open", onOpen);
+        socket.off("error", onError);
+        socket.off("close", onClose);
         options.signal?.removeEventListener("abort", onAbort);
       };
 
@@ -367,9 +426,9 @@ export class WebSocketRealtimeTransport implements RealtimeTransport {
         settled = true;
         cleanupListeners();
         try {
-          socket.close(1000, "Connection failed");
+          socket.terminate();
         } catch {
-          // Ignore close errors during failed dial
+          // Ignore terminate errors during failed dial
         }
         reject(err);
       };
@@ -383,6 +442,7 @@ export class WebSocketRealtimeTransport implements RealtimeTransport {
             socket,
             maxInboundBytes,
             maxSendQueueBytes,
+            maxSendQueueItems,
             maxEventQueueItems,
             extraSecrets,
             ...(options.signal === undefined ? {} : { signal: options.signal }),
@@ -390,28 +450,41 @@ export class WebSocketRealtimeTransport implements RealtimeTransport {
         );
       };
 
-      const onError = (event: Event): void => {
+      const onError = (err: Error): void => {
         const rawMsg =
-          (event as unknown as { error?: Error; message?: string }).error?.message ??
-          (event as unknown as { message?: string }).message ??
+          err.message ||
           `WebSocket connection failed for ${redactUrlSecrets(options.url, extraSecrets)}`;
+        if (/timed out/i.test(rawMsg)) {
+          fail(
+            new TimeoutError(redactSecrets(rawMsg, extraSecrets), {
+              stage: "connect",
+              retryable: true,
+              cause: err,
+              extraSecrets,
+            }),
+          );
+          return;
+        }
         fail(
           new ConnectionError(redactSecrets(rawMsg, extraSecrets), {
             stage: "connect",
             retryable: true,
+            cause: err,
+            extraSecrets,
           }),
         );
       };
 
-      const onClose = (event: CloseEvent): void => {
-        const safeReason = redactSecrets(event.reason || "", extraSecrets);
+      const onClose = (code: number, reasonBuf: Buffer): void => {
+        const safeReason = redactSecrets(reasonBuf.toString("utf8"), extraSecrets);
         fail(
           new ConnectionError(
-            `WebSocket closed before open (code=${event.code}${safeReason ? `, reason=${safeReason}` : ""})`,
+            `WebSocket closed before open (code=${code}${safeReason ? `, reason=${safeReason}` : ""})`,
             {
               stage: "connect",
-              retryable: event.code !== 1008 && event.code !== 1007,
-              details: { code: event.code, reason: safeReason },
+              retryable: code !== 1008 && code !== 1007,
+              details: { code, reason: safeReason },
+              extraSecrets,
             },
           ),
         );
@@ -432,9 +505,9 @@ export class WebSocketRealtimeTransport implements RealtimeTransport {
         }, connectTimeoutMs);
       }
 
-      socket.addEventListener("open", onOpen);
-      socket.addEventListener("error", onError);
-      socket.addEventListener("close", onClose);
+      socket.on("open", onOpen);
+      socket.on("error", onError);
+      socket.on("close", onClose);
       options.signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
