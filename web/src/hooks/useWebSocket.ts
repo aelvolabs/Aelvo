@@ -119,6 +119,10 @@ export function toUiEvent(message: unknown): UIEvent | null {
     return null;
   }
 
+  if (envelope.type === "state") {
+    return uiEvent("runtime_state", "Runtime state", envelope);
+  }
+
   if (envelope.type === "error") {
     const error = record(envelope.error);
     return uiEvent("agent_error", text(error?.message) || "Bridge error", envelope);

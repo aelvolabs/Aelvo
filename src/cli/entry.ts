@@ -8,6 +8,7 @@ import { startBridge } from "../runtime/bridge/server.js";
 import { runDiagnostics, diagnosticsExitCode } from "../runtime/diagnostics.js";
 import { probeLiveSession } from "../intelligence/providers/google/live-probe.js";
 import { GoogleGateway } from "../intelligence/providers/google/gateway.js";
+import { SdkProviderGateway } from "../intelligence/runtime/sdk-gateway.js";
 import { GOOGLE_API_KEY_CREDENTIAL, resolveGoogleApiKey } from "../security/credentials/provider.js";
 import { planFromRequest, materializePlan } from "../planning/planner.js";
 import { toPublicError } from "../shared/errors/index.js";
@@ -517,13 +518,29 @@ async function main(argv: string[]): Promise<number> {
           true,
         );
         return EXIT_OK;
+      case "providers": {
+        const summaries = await app.intelligence.listProviderSummaries();
+        print(
+          asJson
+            ? { engine: app.intelligence.engineMode, activeProvider: app.intelligence.activeProviderId, roles: app.intelligence.providerConfig.roles, providers: summaries }
+            : summaries
+                .map(
+                  (p) =>
+                    `${p.providerId.padEnd(14)} kind=${p.kind.padEnd(6)} enabled=${String(p.enabled).padEnd(5)} cred=${p.credentialSource.padEnd(18)} tier=${p.verificationTier}`,
+                )
+                .join("\n"),
+          asJson,
+        );
+        return EXIT_OK;
+      }
       case "models": {
-        if (!(app.gateway instanceof GoogleGateway)) {
-          print({ models: [], detail: "Google provider is not configured" }, asJson);
+        if (!(app.gateway instanceof GoogleGateway) && !(app.gateway instanceof SdkProviderGateway)) {
+          print({ models: [], detail: "No provider is configured" }, asJson);
           return EXIT_ERROR;
         }
         const limit = Number(flagString(args.flags, "limit") ?? 50);
-        const models = await app.gateway.listModels(Number.isFinite(limit) && limit > 0 ? limit : 50);
+        const allModels = await app.gateway.listModels(Number.isFinite(limit) && limit > 0 ? limit : 50);
+        const models = allModels.slice(0, Number.isFinite(limit) && limit > 0 ? limit : 50);
         print(
           asJson
             ? { model: app.gateway.model, models }

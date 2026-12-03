@@ -1,8 +1,8 @@
 # @aelvo/sdk
 
-Independent, lightweight, provider-independent AI inference and real-time communication SDK built on standard Node.js `>=24` facilities with **zero external runtime dependencies**.
+Independent, lightweight, provider-independent AI inference and real-time communication SDK built on standard Node.js `>=24` facilities with minimal runtime dependencies (`ws` only, lazy-loaded for WebSocket transport).
 
-## Implemented Modules (`SDK-01` – `SDK-07`)
+## Implemented Modules (`SDK-01` – `SDK-08`)
 
 - **Core & Contracts (`@aelvo/sdk`, `@aelvo/sdk/contracts`, `@aelvo/sdk/core`)**: Canonical inference, multimodal message, tool, usage, 5-state capability matrix, cancellation, and retry contracts.
 - **Optional Intelligence & Routing (`@aelvo/sdk/catalog`, `@aelvo/sdk/routing`, `@aelvo/sdk/resilience`, `@aelvo/sdk/accounting`, `@aelvo/sdk/context`, `@aelvo/sdk/cache`)**: Unified `ModelCatalog` with provenance/TTL and hardware resource profiles, 8-stage hard-constraint + multi-objective `ModelRouter` with safe explicit fallback, workload-scoped `ProviderHealthTracker`, 3-state `CircuitBreakerRegistry`, dual-constraint `AdaptiveRateLimiter` (RPM + TPM + concurrency), `UsageLedger` & concurrency-safe `BudgetManager`, `ContextBudgetEstimator`, and disabled-by-default SHA-256 `ResponseCache` + `RequestCoalescer`.
@@ -16,5 +16,5 @@ Independent, lightweight, provider-independent AI inference and real-time commun
 ## Runtime & Dependencies
 
 - **Node.js:** `>=24`
-- **Production dependencies:** `0` (uses standard Node.js `fetch`/Undici, `globalThis.WebSocket`, `node:crypto`, `node:zlib` `crc32`, `TextDecoder`, `AbortSignal`, `ReadableStream`)
+- **Production dependencies:** `1` (`ws` `^8.19.0` with `0` transitive dependencies, lazy-loaded only by `WebSocketTransport` for RFC 6455 `maxPayload` and `perMessageDeflate: false` enforcement; REST/core uses standard Node.js `fetch`/Undici, `node:crypto`, `node:zlib` `crc32`, `TextDecoder`, `AbortSignal`, `ReadableStream`)
 - **Trust Boundary:** `@aelvo/sdk` never reads arbitrary environment variables automatically, never accesses OS credential vaults or AELVO's SQLite/memory/tool execution internals, and isolates local inference endpoints behind explicit trusted endpoint configuration.

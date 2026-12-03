@@ -2,6 +2,7 @@ import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AelvoApplication } from "../app.js";
 import { GoogleGateway } from "../intelligence/providers/google/gateway.js";
+import { SdkProviderGateway } from "../intelligence/runtime/sdk-gateway.js";
 import { detectConfiguredProxyEnv } from "../tools/network/transport.js";
 
 export type DiagnosticStatus = "ok" | "warn" | "fail" | "unverified";
@@ -106,7 +107,7 @@ export async function runDiagnostics(
       : {}),
   });
 
-  if (app.gateway instanceof GoogleGateway) {
+  if (app.gateway instanceof GoogleGateway || app.gateway instanceof SdkProviderGateway) {
     const caps = app.gateway.capabilities();
     checks.push({
       name: "provider_capabilities",

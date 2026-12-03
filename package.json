@@ -59,6 +59,7 @@
     "!**/*.test.js"
   ],
   "dependencies": {
+    "@aelvo/sdk": "^0.1.0",
     "@google/genai": "^1.52.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "pino": "^10.1.0",

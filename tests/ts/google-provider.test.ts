@@ -10,6 +10,7 @@ import { probeLiveSession } from "../../src/intelligence/providers/google/live-p
 import { ProviderRateLimiter, computeRetryDelayMs, extractRetryAfterMs } from "../../src/intelligence/providers/google/rate-limit.js";
 import { sanitizeGeminiJsonSchema } from "../../src/intelligence/providers/google/schema.js";
 import { UnconfiguredGateway } from "../../src/intelligence/providers/unconfigured.js";
+import { SdkProviderGateway } from "../../src/intelligence/runtime/sdk-gateway.js";
 import { silentLogger } from "../../src/observability/logger.js";
 import { RuntimeMetrics } from "../../src/observability/metrics.js";
 import { redactText } from "../../src/observability/redact.js";
@@ -170,7 +171,7 @@ describe("GoogleGateway configuration, credentials, and model capabilities", () 
     expect(app.providerCredentialSource).toBe("none");
 
     await app.credentials.set(GOOGLE_API_KEY_CREDENTIAL, "AIzaSyAppStoredKey1234567890abcdefghijk");
-    expect(app.gateway).toBeInstanceOf(GoogleGateway);
+    expect(app.gateway).toBeInstanceOf(SdkProviderGateway);
     expect(app.providerCredentialSource).toBe("store");
 
     await app.credentials.delete(GOOGLE_API_KEY_CREDENTIAL);

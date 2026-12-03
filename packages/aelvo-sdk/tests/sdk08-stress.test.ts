@@ -6,17 +6,13 @@ import {
   NdjsonDecoder,
   SseDecoder,
   createAIClient,
-  createOpenAIAdapter,
 } from "../src/index.js";
-import {
-  AdaptiveRateLimiter,
-  BudgetManager,
-  ModelCatalog,
-  ResponseCache,
-  UsageLedger,
-  createModelEntry,
-  selectTopEligibleCandidate,
-} from "../src/routing/index.js";
+import { createOpenAIAdapter } from "../src/providers/openai/index.js";
+import { BudgetManager, UsageLedger } from "../src/accounting/index.js";
+import { ResponseCache } from "../src/cache/index.js";
+import { capability, createCapabilities } from "../src/capabilities/matrix.js";
+import { AdaptiveRateLimiter, ProviderHealthTracker } from "../src/resilience/index.js";
+import { selectTopEligibleCandidate } from "../src/routing/index.js";
 
 const servers: WebSocketServer[] = [];
 
@@ -90,7 +86,8 @@ describe("SDK-08 Stress & Memory Stability", () => {
     });
 
     const client = createAIClient({
-      providers: [createOpenAIAdapter({ baseUrl: wsUrl })],
+      provider: "openai",
+      adapter: createOpenAIAdapter({ realtimeBaseUrl: wsUrl }),
       credentials: new ExplicitCredentialResolver({ openai: { kind: "api_key", apiKey: "sk-stress" } }),
     });
 
@@ -103,9 +100,8 @@ describe("SDK-08 Stress & Memory Stability", () => {
       await Promise.all(
         Array.from({ length: concurrency }, async () => {
           const session = await client.connectRealtime({
-            provider: "openai",
             model: "gpt-realtime",
-            modalities: ["text"],
+            responseModalities: ["TEXT"],
           });
           await session.close();
           completed++;
@@ -144,7 +140,7 @@ describe("SDK-08 Stress & Memory Stability", () => {
     }
 
     const budget = new BudgetManager({ maxTotalCost: 1_000 });
-    const ledger = new UsageLedger();
+    const ledger = new UsageLedger({ maxEntries: 5_000 });
     for (let i = 0; i < 2_000; i++) {
       const res = budget.reserve(0.1);
       res.reconcile(0.05);
@@ -160,25 +156,30 @@ describe("SDK-08 Stress & Memory Stability", () => {
       });
     }
     expect(ledger.getTotals().attemptCount).toBe(2_000);
-    expect(budget.getSnapshot().spentCost).toBeCloseTo(100, 4);
+    expect(budget.getSnapshot().remainingCost).toBeCloseTo(900, 4);
 
-    const catalog = new ModelCatalog();
-    catalog.registerAll(
-      Array.from({ length: 5_000 }, (_, i) =>
-        createModelEntry({
-          providerId: i % 2 === 0 ? "openai" : "google",
-          modelId: `model-${i}`,
-          capabilities: { textGeneration: "supported", streaming: "supported" },
-          pricing: { inputPerMillion: 0.1 + (i % 100) * 0.01, outputPerMillion: 0.2, currency: "USD", effectiveDate: "2026-01-01" },
-          latencyP50Ms: 50 + (i % 200),
-          locality: "cloud",
-        }),
-      ),
+    const candidates = Array.from({ length: 5_000 }, (_, i) => ({
+      providerId: i % 2 === 0 ? "openai" : "google",
+      modelId: `model-${i}`,
+      endpointOrigin: i % 2 === 0 ? "https://api.openai.com" : "https://generativelanguage.googleapis.com",
+      isLocal: false,
+      provenance: "documented" as const,
+      capabilities: createCapabilities({
+        textGeneration: capability("supported", "documented"),
+        streaming: capability("supported", "documented"),
+      }),
+      pricing: { inputPerMillion: 0.1 + (i % 100) * 0.01, outputPerMillion: 0.2, currency: "USD", effectiveDate: "2026-01-01" },
+      latencyP50Ms: 50 + (i % 200),
+    }));
+    const health = new ProviderHealthTracker();
+    const selected = selectTopEligibleCandidate(
+      candidates,
+      {
+        operation: "generate",
+        requiredCapabilities: ["textGeneration"],
+      },
+      health,
     );
-    const selected = selectTopEligibleCandidate({
-      catalog,
-      requirements: { operation: "generate", requiredCapabilities: ["textGeneration"] },
-    });
-    expect(selected.selected).toBeDefined();
+    expect(selected?.entry).toBeDefined();
   });
 });

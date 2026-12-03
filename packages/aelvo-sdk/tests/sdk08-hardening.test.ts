@@ -169,6 +169,11 @@ describe("SDK-08 Security, Protocol, State-Machine & Accounting Hardening", () =
     view.setUint32(4, 3, false); // header len 3: 1-byte nameLen + 1-byte name + valType=4 (int needing 4 bytes) -> truncated
     // Compute valid prelude CRC using zlib
     expect(() => dec.push(badFrame)).toThrow(InvalidProtocolResponseError);
+
+    // Invalid prelude CRC32 throws specifically on prelude mismatch
+    const badCrcFrame = new Uint8Array(20);
+    new DataView(badCrcFrame.buffer).setUint32(0, 20, false);
+    expect(() => new AwsEventStreamDecoder().push(badCrcFrame)).toThrow(/prelude CRC32/i);
   });
 
   it("verifies provider protocol fixes (Google thoughtSignature, Anthropic reasoning=false, Cohere ERROR_TOXIC, Bedrock tool merge, OpenAI index/refusal)", async () => {
@@ -297,6 +302,10 @@ describe("SDK-08 Security, Protocol, State-Machine & Accounting Hardening", () =
   it("enforces routing request-substitution revalidation, approved-cloud-only, NaN-safe budget/limiter, epoch-isolated breaker, and O(N) top-1 parity", async () => {
     // 1. NaN / micro-unit precision in BudgetManager & NaN rejection in AdaptiveRateLimiter
     const budget = new BudgetManager({ maxTotalCost: 0.3 });
+    expect(budget.canReserve(Number.NaN, true)).toBe(false);
+    expect(budget.canReserve(-1, true)).toBe(false);
+    expect(budget.canReserve(0.31, true)).toBe(false);
+    expect(budget.canReserve(0.1, true)).toBe(true);
     expect(() => budget.reserve(Number.NaN)).toThrow(InvalidRequestError);
     const r1 = budget.reserve(0.1);
     const r2 = budget.reserve(0.1);
@@ -320,8 +329,12 @@ describe("SDK-08 Security, Protocol, State-Machine & Accounting Hardening", () =
     cb.reset(); // new epoch
     const epochAfterReset = cb.getSnapshot().epoch;
     expect(epochAfterReset).toBeGreaterThan(epochBeforeReset);
-    cb.recordSuccess(true, probe1.epoch); // stale probe from old epoch must be ignored!
-    expect(cb.getSnapshot().epoch).toBe(epochAfterReset);
+    cb.recordFailure(new TimeoutError("t2", { stage: "request" }));
+    clock += 500;
+    const probe2 = cb.tryAcquire();
+    expect(probe2.isProbe).toBe(true);
+    cb.recordSuccess(true, probe1.epoch); // stale probe from old epoch must NOT close newer half_open!
+    expect(cb.getSnapshot().state).toBe("half_open");
 
     // 3. UsageLedger accumulates across distinct attempts, deduplicates within attempt
     const ledger = new UsageLedger();
@@ -341,6 +354,7 @@ describe("SDK-08 Security, Protocol, State-Machine & Accounting Hardening", () =
     const hit2 = cache.get(cReq, cCtx);
     expect((hit2.response!.message.content[0] as { text: string }).text).toBe("orig");
     expect(cache.get(cReq, { ...cCtx, deployment: "dep2" }).hit).toBe(false);
+    expect(cache.get(cReq, { ...cCtx, region: "eu-west1" }).hit).toBe(false);
 
     const teluguDiag = evaluateContextBudget({
       request: { model: "m", messages: [{ role: "user", content: [{ type: "text", text: "తెలుగు".repeat(100) }] }] },

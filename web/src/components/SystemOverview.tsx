@@ -7,14 +7,19 @@ interface SystemOverviewProps {
 
 export function SystemOverview({ events }: SystemOverviewProps) {
   const overview = useMemo(() => {
+    const stateEvents = events.filter((e) => e.type === "runtime_state");
+    const latestState = stateEvents[stateEvents.length - 1];
+    const rt = latestState?.data?.runtime as Record<string, unknown> | undefined;
+    const rtProvider = rt?.provider as Record<string, unknown> | undefined;
+
     // Extract latest overview data from OVERVIEW_UPDATED events
     const overviewEvents = events.filter((e) => e.type === "overview_updated");
     const latest = overviewEvents[overviewEvents.length - 1];
 
     if (!latest?.data) {
       return {
-        provider: "—",
-        model: "—",
+        provider: (rtProvider?.name as string) || "—",
+        model: (rtProvider?.model as string) || "—",
         agents: 0,
         uptime: 0,
         goal: "—",
@@ -25,8 +30,8 @@ export function SystemOverview({ events }: SystemOverviewProps) {
 
     const ov = latest.data.overview as Record<string, unknown> | undefined;
     return {
-      provider: (ov?.provider as string) || "—",
-      model: (ov?.model as string) || "—",
+      provider: (ov?.provider as string) || (rtProvider?.name as string) || "—",
+      model: (ov?.model as string) || (rtProvider?.model as string) || "—",
       agents: (ov?.agents_active as number) || 0,
       uptime: (ov?.uptime_seconds as number) || 0,
       goal: (ov?.current_goal as string) || (latest.data.current_goal as string) || "—",

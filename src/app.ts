@@ -45,6 +45,7 @@ import { GoogleLiveTransport, type LiveTransport } from "./intelligence/provider
 import { LiveSessionManager } from "./intelligence/providers/google/live/session.js";
 import { UnconfiguredGateway } from "./intelligence/providers/unconfigured.js";
 import type { ProviderGateway } from "./intelligence/providers/types.js";
+import { IntelligenceRuntime } from "./intelligence/runtime/intelligence-runtime.js";
 import { McpManager } from "./mcp/manager.js";
 import { TaskRunner, type TaskRunOutcome } from "./runtime/tasks/task-runner.js";
 import { CheckpointStore } from "./runtime/recovery/checkpoints.js";
@@ -103,6 +104,7 @@ export class AelvoApplication {
   readonly coordinator: RunCoordinator;
   private _gateway: ProviderGateway;
   private readonly hasInjectedGateway: boolean;
+  readonly intelligence: IntelligenceRuntime;
   readonly live: LiveSessionManager;
   readonly mcp: McpManager;
   readonly taskRunner: TaskRunner;
@@ -123,6 +125,7 @@ export class AelvoApplication {
     logger: Logger;
     db: Db;
     metrics: RuntimeMetrics;
+    intelligence: IntelligenceRuntime;
     gateway: ProviderGateway;
     hasInjectedGateway: boolean;
     credentials: CredentialService;
@@ -131,6 +134,7 @@ export class AelvoApplication {
     this.config = options.config;
     this.logger = parts.logger;
     this.db = parts.db;
+    this.intelligence = parts.intelligence;
 
     const home = homedir();
     this.paths = {
@@ -252,7 +256,11 @@ export class AelvoApplication {
     });
     this.live = new LiveSessionManager({
       model: this.config.liveModel ?? this.config.model ?? "",
-      transport: options.liveTransport ?? new GoogleLiveTransport(),
+      transport:
+        options.liveTransport ??
+        (this.intelligence.engineMode === "legacy_google"
+          ? new GoogleLiveTransport()
+          : this.intelligence.createLiveTransport()),
       resolveApiKey: async () =>
         (await resolveGoogleApiKey(this.credentials, this.config.apiKey)).apiKey,
       tools: () => this.registry.descriptors(),
@@ -306,11 +314,13 @@ export class AelvoApplication {
     }));
 
     this.credentials.onChange(async (name) => {
-      if (name !== GOOGLE_API_KEY_CREDENTIAL) return;
       // Revoked/rotated credentials must never leave an authenticated Live
-      // connection running on stale material. Reconnect creates a replacement.
-      this.live.invalidateAll("Google credential changed");
-      if (!this.hasInjectedGateway) await this.refreshProviderGateway();
+      // connection or cached SDK client running on stale secret material.
+      if (name === GOOGLE_API_KEY_CREDENTIAL || name.endsWith(".api-key") || name.endsWith(".oauth-token")) {
+        this.live.invalidateAll("Provider credential changed");
+        await this.intelligence.invalidateClients();
+        if (!this.hasInjectedGateway) await this.refreshProviderGateway();
+      }
     });
   }
 
@@ -325,9 +335,19 @@ export class AelvoApplication {
     });
   }
 
-  /** Re-resolve Google credentials cleanly when secrets are added, rotated, or deleted. */
+  /** Re-resolve provider credentials cleanly when secrets are added, rotated, or deleted. */
   async refreshProviderGateway(): Promise<void> {
     if (this.hasInjectedGateway) return;
+
+    if (this.intelligence.engineMode === "sdk") {
+      const { gateway, credentialStatus } = await this.intelligence.createGatewayForRole("primary");
+      this._providerCredentialSource =
+        credentialStatus.source === "unauthenticated_local" ? "none" : credentialStatus.source;
+      this._gateway = gateway;
+      this.coordinator.setGateway(this._gateway);
+      return;
+    }
+
     const resolved = await resolveGoogleApiKey(this.credentials, this.config.apiKey);
     this._providerCredentialSource = resolved.source;
 
@@ -366,13 +386,20 @@ export class AelvoApplication {
       options.credentialBackend ?? createPlatformBackend(options.config.dataDir),
     );
 
+    const intelligence = new IntelligenceRuntime({
+      config: options.config,
+      credentials,
+      logger,
+      metrics,
+    });
+
     let gateway: ProviderGateway;
     let providerCredentialSource: ProviderCredentialSource;
     const hasInjectedGateway = options.gateway !== undefined;
     if (options.gateway !== undefined) {
       gateway = options.gateway;
       providerCredentialSource = "injected";
-    } else {
+    } else if (intelligence.engineMode === "legacy_google") {
       const resolved = await resolveGoogleApiKey(credentials, options.config.apiKey);
       providerCredentialSource = resolved.source;
       if (resolved.detail !== undefined) {
@@ -389,12 +416,23 @@ export class AelvoApplication {
               defaultTimeoutMs: PROVIDER_REQUEST_TIMEOUT_MS,
             })
           : new UnconfiguredGateway();
+    } else {
+      const created = await intelligence.createGatewayForRole("primary");
+      gateway = created.gateway;
+      providerCredentialSource =
+        created.credentialStatus.source === "unauthenticated_local"
+          ? "none"
+          : created.credentialStatus.source;
+      if (created.credentialStatus.detail !== undefined) {
+        logger.warn({ detail: created.credentialStatus.detail }, "Provider credential unavailable; continuing unconfigured");
+      }
     }
 
     const app = new AelvoApplication(options, {
       logger,
       db,
       metrics,
+      intelligence,
       gateway,
       hasInjectedGateway,
       credentials,
@@ -450,9 +488,18 @@ export class AelvoApplication {
       provider: {
         name: provider.name,
         model: provider.model,
+        engineMode: this.intelligence.engineMode,
         configured: provider.name !== "unconfigured",
         credentialSource: this.providerCredentialSource,
         capabilities: provider.capabilities(),
+        roles: this.intelligence.providerConfig.roles,
+        routing: this.intelligence.providerConfig.routing,
+        availableProviders: Object.values(this.intelligence.providerConfig.providers).map((p) => ({
+          providerId: p.providerId,
+          kind: p.kind,
+          enabled: p.enabled,
+          verificationTier: p.verificationTier,
+        })),
       },
       runs: this.runs.recent(10),
       tasks: {
@@ -492,6 +539,7 @@ export class AelvoApplication {
 
   close(): void {
     this.live.close();
+    void this.intelligence.close();
     void this.mcp.disconnectAll();
     this.db.close();
   }
