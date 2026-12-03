@@ -70,9 +70,31 @@ export class SseDecoder {
       this.lineBytes = 0;
     }
 
+    if (this.hasPendingField && this.strictIncompleteTail) {
+      throw new InvalidProtocolResponseError("SSE stream ended with an incomplete event", {
+        ...(this.providerId === undefined ? {} : { providerId: this.providerId }),
+        stage: "stream_parse",
+      });
+    }
+
     const flushed = this.dispatchEvent();
     if (flushed !== undefined) events.push(flushed);
     return events;
+  }
+
+  private appendSegment(segment: string): void {
+    if (segment.length === 0) return;
+    this.lineBytes += Buffer.byteLength(segment, "utf8");
+    if (this.lineBytes > this.maxLineBytes) {
+      throw new InvalidProtocolResponseError(
+        `SSE line exceeded ${this.maxLineBytes} bytes`,
+        {
+          ...(this.providerId === undefined ? {} : { providerId: this.providerId }),
+          stage: "stream_parse",
+        },
+      );
+    }
+    this.lineBuffer = this.lineBuffer.length === 0 ? segment : this.lineBuffer + segment;
   }
 
   private consumeText(text: string): SseEvent[] {
@@ -86,39 +108,66 @@ export class SseDecoder {
       }
     }
 
+    if (this.skipNextLf && i < text.length) {
+      this.skipNextLf = false;
+      if (text.charCodeAt(i) === 0x0a) {
+        i += 1;
+      }
+    }
+
     while (i < text.length) {
-      const ch = text[i]!;
-      if (this.skipNextLf) {
-        this.skipNextLf = false;
-        if (ch === "\n") {
-          i++;
-          continue;
-        }
+      const nextLf = text.indexOf("\n", i);
+      const nextCr = text.indexOf("\r", i);
+      let eol = -1;
+      if (nextLf !== -1 && nextCr !== -1) {
+        eol = nextCr < nextLf ? nextCr : nextLf;
+      } else {
+        eol = nextLf !== -1 ? nextLf : nextCr;
       }
 
-      if (ch === "\r" || ch === "\n") {
-        if (ch === "\r") this.skipNextLf = true;
-        const line = this.lineBuffer;
+      if (eol === -1) {
+        this.appendSegment(text.slice(i));
+        break;
+      }
+
+      const segment = text.slice(i, eol);
+      let line: string;
+      if (this.lineBuffer.length === 0) {
+        if (segment.length > 0) {
+          const segBytes = Buffer.byteLength(segment, "utf8");
+          if (segBytes > this.maxLineBytes) {
+            throw new InvalidProtocolResponseError(
+              `SSE line exceeded ${this.maxLineBytes} bytes`,
+              {
+                ...(this.providerId === undefined ? {} : { providerId: this.providerId }),
+                stage: "stream_parse",
+              },
+            );
+          }
+        }
+        line = segment;
+      } else {
+        this.appendSegment(segment);
+        line = this.lineBuffer;
         this.lineBuffer = "";
         this.lineBytes = 0;
-        const evt = this.processLine(line);
-        if (evt !== undefined) events.push(evt);
-        i++;
-        continue;
       }
 
-      this.lineBytes += Buffer.byteLength(ch, "utf8");
-      if (this.lineBytes > this.maxLineBytes) {
-        throw new InvalidProtocolResponseError(
-          `SSE line exceeded ${this.maxLineBytes} bytes`,
-          {
-            ...(this.providerId === undefined ? {} : { providerId: this.providerId }),
-            stage: "stream_parse",
-          },
-        );
+      const evt = this.processLine(line);
+      if (evt !== undefined) events.push(evt);
+
+      if (text.charCodeAt(eol) === 0x0d) {
+        if (eol + 1 < text.length && text.charCodeAt(eol + 1) === 0x0a) {
+          i = eol + 2;
+        } else {
+          if (eol + 1 >= text.length) {
+            this.skipNextLf = true;
+          }
+          i = eol + 1;
+        }
+      } else {
+        i = eol + 1;
       }
-      this.lineBuffer += ch;
-      i++;
     }
 
     return events;
@@ -184,7 +233,8 @@ export class SseDecoder {
 
   private dispatchEvent(): SseEvent | undefined {
     if (!this.hasPendingField) return undefined;
-    const data = this.dataLines.join("\n");
+    const hadData = this.dataLines.length > 0;
+    const data = hadData ? this.dataLines.join("\n") : "";
     const eventName = this.eventType || "message";
     const id = this.lastEventId;
     const retryMs = this.retryMs;
@@ -195,7 +245,7 @@ export class SseDecoder {
     this.retryMs = undefined;
     this.hasPendingField = false;
 
-    if (data.length === 0 && eventName === "message" && id === undefined && retryMs === undefined) {
+    if (!hadData && eventName === "message" && retryMs === undefined) {
       return undefined;
     }
 

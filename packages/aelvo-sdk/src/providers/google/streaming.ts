@@ -27,6 +27,8 @@ import { extractGoogleGroundingMetadata, type NormalizedGroundingMetadata } from
 import type { GeminiErrorPayload, GeminiGenerateContentResponse } from "./protocol.js";
 
 export function streamGeminiGenerateContent(params: {
+  readonly providerId?: string;
+  readonly path?: string;
   readonly request: InferenceRequest;
   readonly endpoint: NormalizedEndpoint;
   readonly http: HttpTransport;
@@ -36,6 +38,7 @@ export function streamGeminiGenerateContent(params: {
   }>;
   readonly telemetry?: TelemetrySink;
 }): InferenceStream {
+  const providerId = params.providerId ?? "google";
   const { modelId, body } = buildGeminiRequestBody(params.request);
   const localAbort = new AbortController();
   const callerSignal = params.request.options?.signal;
@@ -66,10 +69,10 @@ export function streamGeminiGenerateContent(params: {
       const { headers, secrets } = await params.resolveHeaders();
       try {
         streamHandle = await params.http.requestStream({
-          providerId: "google",
+          providerId,
           endpoint: params.endpoint,
           method: "POST",
-          path: `/models/${encodeURIComponent(modelId)}:streamGenerateContent`,
+          path: params.path ?? `/models/${encodeURIComponent(modelId)}:streamGenerateContent`,
           query: { alt: "sse" },
           headers,
           body,

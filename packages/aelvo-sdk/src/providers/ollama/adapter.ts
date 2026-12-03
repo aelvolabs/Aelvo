@@ -491,18 +491,23 @@ export function createOllamaAdapter(options: OllamaAdapterOptions = {}): Provide
 
         stream(request: InferenceRequest): InferenceStream {
           const { modelId, path, body } = buildOllamaRequestBody(request, options.keepAlive, true);
-          return streamOllamaNative({
-            modelId,
-            path,
-            body,
-            endpoint,
-            http,
-            ...(request.options?.signal === undefined ? {} : { signal: request.options.signal }),
-            ...(request.options?.timeoutMs === undefined
-              ? {}
-              : { timeoutMs: request.options.timeoutMs }),
-            ...(context.telemetry === undefined ? {} : { telemetry: context.telemetry }),
-          });
+          return limiter.wrapStream(
+            () =>
+              streamOllamaNative({
+                modelId,
+                path,
+                body,
+                endpoint,
+                http,
+                ...(request.options?.signal === undefined ? {} : { signal: request.options.signal }),
+                ...(request.options?.timeoutMs === undefined
+                  ? {}
+                  : { timeoutMs: request.options.timeoutMs }),
+                ...(context.telemetry === undefined ? {} : { telemetry: context.telemetry }),
+              }),
+            request.options?.signal,
+            context.providerId,
+          );
         },
 
         async embed(request: EmbeddingRequest): Promise<EmbeddingResponse> {
@@ -515,65 +520,71 @@ export function createOllamaAdapter(options: OllamaAdapterOptions = {}): Provide
           const modelId =
             typeof request.model === "string" ? request.model : request.model.modelId;
 
-          try {
-            const res = await http.requestJson<OllamaEmbedResponseWire>({
-              providerId: context.providerId,
-              endpoint,
-              method: "POST",
-              path: "/api/embed",
-              body: {
-                model: modelId,
-                input: request.inputs.length === 1 ? request.inputs[0] : [...request.inputs],
-                ...(request.dimensions === undefined ? {} : { dimensions: request.dimensions }),
-              },
-              ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
-              ...(request.signal === undefined ? {} : { signal: request.signal }),
-              ...(context.telemetry === undefined ? {} : { telemetry: context.telemetry }),
-            });
-
-            const rawVecs = res.data.embeddings;
-            if (!Array.isArray(rawVecs) || rawVecs.length !== request.inputs.length) {
-              throw new InvalidProtocolResponseError(
-                `Ollama /api/embed returned ${Array.isArray(rawVecs) ? rawVecs.length : 0} vectors for ${request.inputs.length} inputs`,
-                { providerId: context.providerId, stage: "response" },
-              );
-            }
-
-            const embeddings: EmbeddingVector[] = rawVecs.map((vec, index) => {
-              if (!Array.isArray(vec) || vec.length === 0) {
-                throw new InvalidProtocolResponseError(`Ollama embedding vector ${index} is empty`, {
+          return await limiter.run(
+            async () => {
+              try {
+                const res = await http.requestJson<OllamaEmbedResponseWire>({
                   providerId: context.providerId,
-                  stage: "response",
+                  endpoint,
+                  method: "POST",
+                  path: "/api/embed",
+                  body: {
+                    model: modelId,
+                    input: request.inputs.length === 1 ? request.inputs[0] : [...request.inputs],
+                    ...(request.dimensions === undefined ? {} : { dimensions: request.dimensions }),
+                  },
+                  ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
+                  ...(request.signal === undefined ? {} : { signal: request.signal }),
+                  ...(context.telemetry === undefined ? {} : { telemetry: context.telemetry }),
                 });
-              }
-              for (const v of vec) {
-                if (typeof v !== "number" || !Number.isFinite(v)) {
+
+                const rawVecs = res.data.embeddings;
+                if (!Array.isArray(rawVecs) || rawVecs.length !== request.inputs.length) {
                   throw new InvalidProtocolResponseError(
-                    `Ollama embedding vector ${index} contains non-finite number`,
+                    `Ollama /api/embed returned ${Array.isArray(rawVecs) ? rawVecs.length : 0} vectors for ${request.inputs.length} inputs`,
                     { providerId: context.providerId, stage: "response" },
                   );
                 }
-              }
-              if (request.dimensions !== undefined && vec.length !== request.dimensions) {
-                throw new InvalidProtocolResponseError(
-                  `Ollama returned ${vec.length} dimensions, expected ${request.dimensions}`,
-                  { providerId: context.providerId, stage: "response" },
-                );
-              }
-              return { index, values: vec };
-            });
 
-            return {
-              providerId: context.providerId,
-              modelId: res.data.model ?? modelId,
-              embeddings,
-              ...(res.data.prompt_eval_count === undefined
-                ? {}
-                : { usage: { inputTokens: res.data.prompt_eval_count } }),
-            };
-          } catch (err) {
-            throw normalizeThrownOllamaError(err);
-          }
+                const embeddings: EmbeddingVector[] = rawVecs.map((vec, index) => {
+                  if (!Array.isArray(vec) || vec.length === 0) {
+                    throw new InvalidProtocolResponseError(`Ollama embedding vector ${index} is empty`, {
+                      providerId: context.providerId,
+                      stage: "response",
+                    });
+                  }
+                  for (const v of vec) {
+                    if (typeof v !== "number" || !Number.isFinite(v)) {
+                      throw new InvalidProtocolResponseError(
+                        `Ollama embedding vector ${index} contains non-finite number`,
+                        { providerId: context.providerId, stage: "response" },
+                      );
+                    }
+                  }
+                  if (request.dimensions !== undefined && vec.length !== request.dimensions) {
+                    throw new InvalidProtocolResponseError(
+                      `Ollama returned ${vec.length} dimensions, expected ${request.dimensions}`,
+                      { providerId: context.providerId, stage: "response" },
+                    );
+                  }
+                  return { index, values: vec };
+                });
+
+                return {
+                  providerId: context.providerId,
+                  modelId: res.data.model ?? modelId,
+                  embeddings,
+                  ...(res.data.prompt_eval_count === undefined
+                    ? {}
+                    : { usage: { inputTokens: res.data.prompt_eval_count } }),
+                };
+              } catch (err) {
+                throw normalizeThrownOllamaError(err);
+              }
+            },
+            request.signal,
+            context.providerId,
+          );
         },
 
         async discoverModels(): Promise<readonly ModelMetadata[]> {

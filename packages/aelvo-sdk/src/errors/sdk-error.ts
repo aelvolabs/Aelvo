@@ -41,7 +41,12 @@ export interface SdkErrorOptions {
 
 function safeCause(cause: unknown, extraSecrets: readonly string[]): unknown {
   if (cause === undefined) return undefined;
-  if (cause instanceof AelvoSdkError) return cause;
+  if (cause instanceof AelvoSdkError) {
+    if (extraSecrets.length === 0) return cause;
+    const sanitized = new Error(redactSecrets(cause.message, extraSecrets));
+    sanitized.name = cause.name;
+    return sanitized;
+  }
   if (cause instanceof Error) {
     const sanitized = new Error(redactSecrets(cause.message, extraSecrets));
     sanitized.name = cause.name;

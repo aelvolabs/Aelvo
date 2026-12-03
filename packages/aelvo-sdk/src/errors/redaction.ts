@@ -13,7 +13,7 @@ const SECRET_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/([?&;](?:key|api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password|secret|token)=)[^&#\s]+/gi, "$1[REDACTED]"],
 ];
 
-const SENSITIVE_KEY_NAME = /^(?:api[-_]?key|authorization|proxy-authorization|x-api-key|x-goog-api-key|token|access[-_]?token|refresh[-_]?token|secret|password|client[-_]?secret|signature)$/i;
+const SENSITIVE_KEY_NAME = /^(?:api[-_]?key|authorization|proxy-authorization|x-api-key|x-goog-api-key|x-auth-token|x-amz-security-token|token|access[-_]?token|refresh[-_]?token|session[-_]?token|secret|secret[-_]?access[-_]?key|password|client[-_]?secret|private[-_]?key|signature|cookie|set-cookie)$/i;
 
 export function redactSecrets(input: string, extraSecrets: readonly string[] = []): string {
   let out = input;

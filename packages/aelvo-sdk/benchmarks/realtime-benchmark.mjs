@@ -5,9 +5,11 @@ import { WebSocketServer } from "ws";
 
 const sdkUrl = pathToFileURL("D:/aelvo/packages/aelvo-sdk/dist/index.js").href;
 const googleUrl = pathToFileURL("D:/aelvo/packages/aelvo-sdk/dist/providers/google/index.js").href;
+const openaiRealtimeUrl = pathToFileURL("D:/aelvo/packages/aelvo-sdk/dist/providers/openai/realtime/index.js").href;
 
 const { createAIClient, ExplicitCredentialResolver, encodePcmBase64, decodePcmBase64 } = await import(sdkUrl);
 const { createGoogleAdapter, normalizeGeminiLiveServerMessage } = await import(googleUrl);
+const { createOpenAIRealtimeProtocolState, normalizeOpenAIRealtimeServerMessage } = await import(openaiRealtimeUrl);
 
 function percentile(sorted, p) {
   if (sorted.length === 0) return 0;
@@ -39,6 +41,9 @@ function measureImport(expr) {
 const bare = measureImport("");
 const aelvoLive = measureImport(
   `await import('${sdkUrl}'); await import('${googleUrl}');`,
+);
+const aelvoOpenAIRealtime = measureImport(
+  `await import('${sdkUrl}'); await import('${openaiRealtimeUrl}');`,
 );
 const official = measureImport(`await import('@google/genai');`);
 
@@ -105,6 +110,16 @@ await new Promise((r) => wss.close(r));
 setupLatencies.sort((a, b) => a - b);
 parseLatencies.sort((a, b) => a - b);
 
+const oaState = createOpenAIRealtimeProtocolState("audio/pcm;rate=24000");
+const oaSampleMsg = { type: "response.output_audio.delta", item_id: "i1", content_index: 0, delta: b64 };
+const oaParseLatencies = [];
+for (let i = 0; i < 20; i++) {
+  const p0 = performance.now();
+  normalizeOpenAIRealtimeServerMessage(oaSampleMsg, { generationId: "g1", state: oaState });
+  oaParseLatencies.push(performance.now() - p0);
+}
+oaParseLatencies.sort((a, b) => a - b);
+
 console.log(
   JSON.stringify(
     {
@@ -112,11 +127,14 @@ console.log(
         bare_p50: bare.p50,
         aelvo_sdk_live_p50: aelvoLive.p50,
         aelvo_sdk_live_p95: aelvoLive.p95,
+        aelvo_sdk_openai_realtime_p50: aelvoOpenAIRealtime.p50,
+        aelvo_sdk_openai_realtime_p95: aelvoOpenAIRealtime.p95,
         official_google_sdk_p50: official.p50,
         official_google_sdk_p95: official.p95,
       },
       incrementalRssBytes: {
         aelvo_sdk_live: aelvoLive.rss - bare.rss,
+        aelvo_sdk_openai_realtime: aelvoOpenAIRealtime.rss - bare.rss,
         official_google_sdk: official.rss - bare.rss,
       },
       audioThroughputMBps: { encode: encodeMbps, decode: decodeMbps },
@@ -125,8 +143,10 @@ console.log(
         p95: percentile(setupLatencies, 95),
       },
       serverMessageParseMs: {
-        p50: percentile(parseLatencies, 50),
-        p95: percentile(parseLatencies, 95),
+        google_live_p50: percentile(parseLatencies, 50),
+        google_live_p95: percentile(parseLatencies, 95),
+        openai_realtime_p50: percentile(oaParseLatencies, 50),
+        openai_realtime_p95: percentile(oaParseLatencies, 95),
       },
     },
     null,

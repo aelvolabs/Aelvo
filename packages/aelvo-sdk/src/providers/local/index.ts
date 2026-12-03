@@ -6,6 +6,7 @@ export {
   type LocalServerExtensionOptions,
 } from "./extensions.js";
 export { LocalConcurrencyLimiter, type LocalConcurrencyOptions } from "./limiter.js";
+export { connectLocalRealtimeSession, type LocalRealtimeConnectParams } from "./realtime.js";
 export type {
   LocalHardwareProfile,
   LocalLifecycleOperations,

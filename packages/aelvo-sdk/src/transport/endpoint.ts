@@ -27,17 +27,33 @@ const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 const FORBIDDEN_EXTENSION_KEYS = new Set([
   "baseurl",
   "base_url",
+  "base-url",
   "endpoint",
   "url",
   "host",
   "origin",
   "apikey",
   "api_key",
+  "api-key",
+  "x-api-key",
+  "x-goog-api-key",
   "authorization",
+  "proxy-authorization",
   "token",
+  "access_token",
+  "accesstoken",
+  "refresh_token",
+  "refreshtoken",
+  "secret",
   "bearer",
   "headers",
   "credentials",
+  "cookie",
+  "set-cookie",
+  "proxy",
+  "dispatcher",
+  "agent",
+  "rejectunauthorized",
 ]);
 
 export function isLoopbackHostname(hostname: string): boolean {
@@ -121,10 +137,23 @@ export function resolveEndpointPath(
       stage: "validation",
     });
   }
+  const baseUrlObj = new URL(endpoint.baseUrl);
   const cleanRel = relativePath.startsWith("/") ? relativePath : `/${relativePath}`;
   const target = new URL(`${endpoint.baseUrl}${cleanRel}`);
   if (target.origin !== endpoint.origin) {
     throw new InvalidRequestError("Resolved URL escaped configured endpoint origin", {
+      stage: "validation",
+    });
+  }
+  const basePathPrefix = baseUrlObj.pathname.endsWith("/")
+    ? baseUrlObj.pathname
+    : `${baseUrlObj.pathname}/`;
+  if (
+    baseUrlObj.pathname !== "/" &&
+    target.pathname !== baseUrlObj.pathname &&
+    !target.pathname.startsWith(basePathPrefix)
+  ) {
+    throw new InvalidRequestError("Resolved URL escaped configured endpoint base path", {
       stage: "validation",
     });
   }
@@ -136,16 +165,16 @@ export function resolveEndpointPath(
   return target;
 }
 
-/**
- * Rejects per-request provider extension fields that attempt to override
- * credentials, endpoints, or security-sensitive headers.
- */
-export function assertSafeExtensions(
-  extensions: Readonly<Record<string, unknown>> | undefined,
-  providerId?: string,
-): void {
-  if (extensions === undefined) return;
-  for (const key of Object.keys(extensions)) {
+function scanExtensions(value: unknown, providerId: string | undefined, depth: number): void {
+  if (depth > 10 || value === null || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      scanExtensions(item, providerId, depth + 1);
+    }
+    return;
+  }
+  const obj = value as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
     if (FORBIDDEN_EXTENSION_KEYS.has(key.toLowerCase())) {
       throw new InvalidRequestError(
         `Extension field "${key}" cannot override credentials, headers, or endpoint configuration`,
@@ -155,5 +184,19 @@ export function assertSafeExtensions(
         },
       );
     }
+    scanExtensions(obj[key], providerId, depth + 1);
   }
+}
+
+/**
+ * Rejects per-request provider extension fields (including nested objects/arrays
+ * and header/key variants) that attempt to override credentials, endpoints, or
+ * security-sensitive transport configuration.
+ */
+export function assertSafeExtensions(
+  extensions: Readonly<Record<string, unknown>> | undefined,
+  providerId?: string,
+): void {
+  if (extensions === undefined) return;
+  scanExtensions(extensions, providerId, 0);
 }

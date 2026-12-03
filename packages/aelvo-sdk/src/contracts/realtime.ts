@@ -19,11 +19,15 @@ export type RealtimeActivityState =
   | "tool_pending"
   | "interrupted";
 
+export type RealtimeAudioCodec = "pcm16" | "g711_ulaw" | "g711_alaw";
+
 export interface RealtimeAudioFormat {
   readonly mimeType: string;
+  readonly codec?: RealtimeAudioCodec;
   readonly sampleRate: number;
   readonly channels: number;
   readonly bitsPerSample: number;
+  readonly bytesPerSample?: number;
 }
 
 export interface RealtimeAudioChunk {
@@ -36,11 +40,15 @@ export interface RealtimeAudioChunk {
 export interface RealtimeSpeechConfig {
   readonly voiceName?: string;
   readonly languageCode?: string;
+  readonly inputAudioMimeType?: string;
+  readonly outputAudioMimeType?: string;
+  readonly speed?: number;
 }
 
 export interface RealtimeTranscriptionConfig {
   readonly input?: boolean;
   readonly output?: boolean;
+  readonly model?: string;
   readonly inputLanguageCodes?: readonly string[];
   readonly outputLanguageCodes?: readonly string[];
 }
@@ -49,11 +57,16 @@ export type RealtimeActivitySensitivity = "low" | "high" | "unspecified";
 
 export interface RealtimeVadConfig {
   readonly mode?: "automatic" | "manual";
+  readonly type?: "server_vad" | "semantic_vad";
+  readonly threshold?: number;
+  readonly eagerness?: "low" | "medium" | "high" | "auto";
   readonly startOfSpeechSensitivity?: RealtimeActivitySensitivity;
   readonly endOfSpeechSensitivity?: RealtimeActivitySensitivity;
   readonly prefixPaddingMs?: number;
   readonly silenceDurationMs?: number;
   readonly activityHandling?: "interrupt" | "no_interrupt";
+  readonly createResponse?: boolean;
+  readonly interruptResponse?: boolean;
 }
 
 export interface RealtimeCompressionConfig {
@@ -151,6 +164,57 @@ export type RealtimeInboundEvent =
       readonly mimeType: string;
       readonly format: RealtimeAudioFormat;
       readonly generationId: string;
+      readonly itemId?: string;
+      readonly contentIndex?: number;
+      readonly durationMs?: number;
+    }
+  | {
+      readonly type: "vad_speech_started";
+      readonly audioStartMs?: number;
+      readonly itemId?: string;
+    }
+  | {
+      readonly type: "vad_speech_stopped";
+      readonly audioEndMs?: number;
+      readonly itemId?: string;
+    }
+  | {
+      readonly type: "input_audio_committed";
+      readonly itemId?: string;
+      readonly previousItemId?: string;
+    }
+  | {
+      readonly type: "response_created";
+      readonly responseId: string;
+      readonly generationId: string;
+    }
+  | {
+      readonly type: "response_done";
+      readonly responseId?: string;
+      readonly status: "completed" | "incomplete" | "failed" | "cancelled";
+      readonly generationId: string;
+      readonly reason?: string;
+    }
+  | {
+      readonly type: "conversation_item_created";
+      readonly itemId: string;
+      readonly role?: string;
+      readonly itemType?: string;
+    }
+  | {
+      readonly type: "conversation_item_truncated";
+      readonly itemId: string;
+      readonly contentIndex: number;
+      readonly audioEndMs: number;
+    }
+  | {
+      readonly type: "conversation_item_deleted";
+      readonly itemId: string;
+    }
+  | {
+      readonly type: "audio_dropped";
+      readonly droppedChunks: number;
+      readonly droppedBytes: number;
     }
   | {
       readonly type: "input_transcription";
@@ -240,6 +304,12 @@ export interface RealtimeSessionBoundary extends AsyncIterable<RealtimeInboundEv
   sendAudioStreamEnd(): Promise<void>;
   sendToolResponses(responses: readonly RealtimeToolResponse[]): Promise<void>;
   interrupt(): Promise<RealtimeInterruptionResult>;
+  cancelResponse?(responseId?: string): Promise<void>;
+  truncateAudio?(itemId: string, contentIndex: number, audioEndMs: number): Promise<void>;
+  deleteItem?(itemId: string): Promise<void>;
+  updateSession?(patch: Partial<RealtimeSessionConfig>): Promise<void>;
+  recordAudioPlayback?(durationMs: number): void;
+  getPlayedAudioMs?(): number;
   close(reason?: string): Promise<void>;
   toJSON(): Record<string, unknown>;
 }

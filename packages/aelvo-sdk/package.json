@@ -40,9 +40,21 @@
       "types": "./dist/providers/google/index.d.ts",
       "default": "./dist/providers/google/index.js"
     },
+    "./providers/vertex": {
+      "types": "./dist/providers/vertex/index.d.ts",
+      "default": "./dist/providers/vertex/index.js"
+    },
+    "./providers/azure": {
+      "types": "./dist/providers/azure/index.d.ts",
+      "default": "./dist/providers/azure/index.js"
+    },
     "./providers/openai": {
       "types": "./dist/providers/openai/index.d.ts",
       "default": "./dist/providers/openai/index.js"
+    },
+    "./providers/openai/realtime": {
+      "types": "./dist/providers/openai/realtime/index.d.ts",
+      "default": "./dist/providers/openai/realtime/index.js"
     },
     "./providers/compatible": {
       "types": "./dist/providers/compatible/index.d.ts",
@@ -67,6 +79,30 @@
     "./providers/local": {
       "types": "./dist/providers/local/index.d.ts",
       "default": "./dist/providers/local/index.js"
+    },
+    "./catalog": {
+      "types": "./dist/catalog/index.d.ts",
+      "default": "./dist/catalog/index.js"
+    },
+    "./resilience": {
+      "types": "./dist/resilience/index.d.ts",
+      "default": "./dist/resilience/index.js"
+    },
+    "./routing": {
+      "types": "./dist/routing/index.d.ts",
+      "default": "./dist/routing/index.js"
+    },
+    "./accounting": {
+      "types": "./dist/accounting/index.d.ts",
+      "default": "./dist/accounting/index.js"
+    },
+    "./context": {
+      "types": "./dist/context/index.d.ts",
+      "default": "./dist/context/index.js"
+    },
+    "./cache": {
+      "types": "./dist/cache/index.d.ts",
+      "default": "./dist/cache/index.js"
     },
     "./transport": {
       "types": "./dist/transport/index.d.ts",

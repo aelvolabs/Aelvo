@@ -22,6 +22,7 @@ import {
 } from "../openai/chat/client.js";
 import { streamOpenAIChatCompletion } from "../openai/chat/streaming.js";
 import { executeOpenAIEmbeddings } from "../openai/embeddings.js";
+import { LocalConcurrencyLimiter, type LocalConcurrencyOptions } from "../local/limiter.js";
 import { getCompatibleProfileCapabilities } from "./capabilities.js";
 import {
   COMPATIBLE_PROFILES,
@@ -38,6 +39,7 @@ export interface CompatibleAdapterOptions {
   readonly allowInsecureLocalHttp?: boolean;
   readonly allowPlainHttpForPrivateLan?: boolean;
   readonly trustKind?: "cloud_https" | "explicit_local_http" | "explicit_trusted_http";
+  readonly concurrency?: LocalConcurrencyOptions;
   readonly structuredValidator?: OpenAIStructuredValidator;
 }
 
@@ -95,6 +97,9 @@ export function createCompatibleAdapter(
         providerId: context.providerId,
         isLocal: isLocalEndpoint,
       };
+      const localLimiter = isLocalEndpoint
+        ? new LocalConcurrencyLimiter(options.concurrency)
+        : undefined;
 
       const query: Record<string, string> = {};
       if (profileId === "azure-openai") {
@@ -164,37 +169,45 @@ export function createCompatibleAdapter(
         },
 
         async generate(request: InferenceRequest): Promise<InferenceResponse> {
-          return await executeOpenAIChatGenerate({
-            request,
-            profile: effectiveProfile,
-            endpoint: resolvedEndpoint,
-            http: context.http,
-            path: "/chat/completions",
-            ...(hasQuery ? { query } : {}),
-            resolveHeaders: () => resolveHeaders("generate"),
-            ...(options.structuredValidator === undefined
-              ? {}
-              : { structuredValidator: options.structuredValidator }),
-            ...(context.telemetry === undefined ? {} : { telemetry: context.telemetry }),
-          });
+          const runGenerate = () =>
+            executeOpenAIChatGenerate({
+              request,
+              profile: effectiveProfile,
+              endpoint: resolvedEndpoint,
+              http: context.http,
+              path: "/chat/completions",
+              ...(hasQuery ? { query } : {}),
+              resolveHeaders: () => resolveHeaders("generate"),
+              ...(options.structuredValidator === undefined
+                ? {}
+                : { structuredValidator: options.structuredValidator }),
+              ...(context.telemetry === undefined ? {} : { telemetry: context.telemetry }),
+            });
+          return localLimiter !== undefined
+            ? await localLimiter.run(runGenerate, request.options?.signal, context.providerId)
+            : await runGenerate();
         },
 
         stream(request: InferenceRequest): InferenceStream {
           const { modelId, body } = buildOpenAIChatRequestBody(request, effectiveProfile, true);
-          return streamOpenAIChatCompletion({
-            providerId: context.providerId,
-            modelId,
-            path: "/chat/completions",
-            ...(hasQuery ? { query } : {}),
-            body,
-            endpoint: resolvedEndpoint,
-            http: context.http,
-            resolveHeaders: () => resolveHeaders("stream"),
-            ...(request.options?.signal === undefined ? {} : { signal: request.options.signal }),
-            ...(request.options?.timeoutMs === undefined ? {} : { timeoutMs: request.options.timeoutMs }),
-            isLocal: isLocalEndpoint,
-            ...(context.telemetry === undefined ? {} : { telemetry: context.telemetry }),
-          });
+          const startStream = () =>
+            streamOpenAIChatCompletion({
+              providerId: context.providerId,
+              modelId,
+              path: "/chat/completions",
+              ...(hasQuery ? { query } : {}),
+              body,
+              endpoint: resolvedEndpoint,
+              http: context.http,
+              resolveHeaders: () => resolveHeaders("stream"),
+              ...(request.options?.signal === undefined ? {} : { signal: request.options.signal }),
+              ...(request.options?.timeoutMs === undefined ? {} : { timeoutMs: request.options.timeoutMs }),
+              isLocal: isLocalEndpoint,
+              ...(context.telemetry === undefined ? {} : { telemetry: context.telemetry }),
+            });
+          return localLimiter !== undefined
+            ? localLimiter.wrapStream(startStream, request.options?.signal, context.providerId)
+            : startStream();
         },
 
         async embed(request: EmbeddingRequest): Promise<EmbeddingResponse> {
@@ -204,16 +217,20 @@ export function createCompatibleAdapter(
               { providerId: context.providerId, details: { operation: "embed" } },
             );
           }
-          return await executeOpenAIEmbeddings({
-            providerId: context.providerId,
-            request,
-            endpoint: resolvedEndpoint,
-            http: context.http,
-            ...(hasQuery ? { query } : {}),
-            isLocal: isLocalEndpoint,
-            resolveHeaders: () => resolveHeaders("embed"),
-            ...(context.telemetry === undefined ? {} : { telemetry: context.telemetry }),
-          });
+          const runEmbed = () =>
+            executeOpenAIEmbeddings({
+              providerId: context.providerId,
+              request,
+              endpoint: resolvedEndpoint,
+              http: context.http,
+              ...(hasQuery ? { query } : {}),
+              isLocal: isLocalEndpoint,
+              resolveHeaders: () => resolveHeaders("embed"),
+              ...(context.telemetry === undefined ? {} : { telemetry: context.telemetry }),
+            });
+          return localLimiter !== undefined
+            ? await localLimiter.run(runEmbed, request.signal, context.providerId)
+            : await runEmbed();
         },
 
         async discoverModels(): Promise<readonly ModelMetadata[]> {

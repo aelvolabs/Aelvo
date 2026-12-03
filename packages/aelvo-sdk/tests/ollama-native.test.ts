@@ -301,4 +301,80 @@ describe("Ollama native local adapter", () => {
     ).rejects.toBeInstanceOf(LocalServerUnavailableError);
     await down.close();
   });
+
+  it("enforces LocalConcurrencyLimiter across Ollama streams and releases slots on early consumer break", async () => {
+    let activeRequests = 0;
+    let maxObservedActive = 0;
+
+    const baseUrl = await startServer((_req, rawBody, res) => {
+      activeRequests += 1;
+      maxObservedActive = Math.max(maxObservedActive, activeRequests);
+      const parsed = JSON.parse(rawBody) as { stream?: boolean };
+      if (parsed.stream === false) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            model: "qwen3:4b",
+            message: { role: "assistant", content: "Three" },
+            done: true,
+            done_reason: "stop",
+          }),
+        );
+        activeRequests -= 1;
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/x-ndjson" });
+      res.write(JSON.stringify({ model: "qwen3:4b", message: { role: "assistant", content: "One " }, done: false }) + "\n");
+      const timer = setTimeout(() => {
+        if (!res.writableEnded) {
+          res.write(JSON.stringify({ model: "qwen3:4b", message: { role: "assistant", content: "Two" }, done: true }) + "\n");
+          res.end();
+        }
+        activeRequests -= 1;
+      }, 40);
+      res.on("close", () => {
+        clearTimeout(timer);
+        if (activeRequests > 0) activeRequests -= 1;
+      });
+    });
+
+    const client = createAIClient({
+      provider: "ollama",
+      adapter: createOllamaAdapter({
+        baseUrl,
+        concurrency: { maxConcurrent: 1, maxQueueSize: 4, queueTimeoutMs: 2_000 },
+      }),
+    });
+
+    // 1. Early break releases the concurrency slot immediately for the next request
+    const s1 = client.stream({
+      model: "qwen3:4b",
+      messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+    });
+    for await (const evt of s1) {
+      if (evt.type === "text_delta") break;
+    }
+
+    // 2. Concurrent stream + generate serialize strictly (maxObservedActive === 1)
+    const s2Promise = (async () => {
+      const s2 = client.stream({
+        model: "qwen3:4b",
+        messages: [{ role: "user", content: [{ type: "text", text: "two" }] }],
+      });
+      let text = "";
+      for await (const evt of s2) {
+        if (evt.type === "text_delta") text += evt.delta;
+      }
+      return text;
+    })();
+    const gPromise = client.generate({
+      model: "qwen3:4b",
+      messages: [{ role: "user", content: [{ type: "text", text: "three" }] }],
+    });
+
+    const [s2Text] = await Promise.all([s2Promise, gPromise]);
+    expect(s2Text).toBe("One Two");
+    expect(maxObservedActive).toBe(1);
+    await client.close();
+  });
 });

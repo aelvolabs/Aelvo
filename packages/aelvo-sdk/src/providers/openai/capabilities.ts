@@ -1,6 +1,7 @@
 import { capability, createCapabilities, createUnknownCapabilities } from "../../capabilities/matrix.js";
 import type { ModelMetadata, ProviderCapabilities } from "../../contracts/capabilities.js";
 import type { OpenAIModelWire } from "./protocol.js";
+import { isOpenAIRealtimeModel } from "./realtime/capabilities.js";
 
 interface OpenAIModelProfile {
   readonly reasoning: "supported" | "unsupported";
@@ -109,6 +110,39 @@ export function getOpenAICapabilities(modelId?: string): ProviderCapabilities {
         embeddings: capability("supported", "documented"),
         reasoning: capability("supported", "documented"),
         imageInput: capability("supported", "documented"),
+        audioInput: capability("supported", "documented"),
+        audioOutput: capability("supported", "documented"),
+        realtimeSessions: capability("supported", "documented"),
+        inputTranscription: capability("supported", "documented"),
+        outputTranscription: capability("supported", "documented"),
+        activityDetection: capability("supported", "documented"),
+        interruption: capability("supported", "documented"),
+        localInference: capability("unsupported", "documented"),
+      },
+      "unknown",
+      "documented",
+    );
+  }
+
+  if (isOpenAIRealtimeModel(modelId)) {
+    return createCapabilities(
+      {
+        textGeneration: capability("supported", "documented"),
+        streaming: capability("supported", "documented"),
+        functionCalling: capability("supported", "documented"),
+        parallelFunctionCalling: capability("supported", "documented"),
+        structuredOutputs: capability("unsupported", "documented"),
+        embeddings: capability("unsupported", "documented"),
+        reasoning: capability("unsupported", "documented"),
+        imageInput: capability("unsupported", "documented"),
+        audioInput: capability("supported", "documented"),
+        audioOutput: capability("supported", "documented"),
+        realtimeSessions: capability("supported", "documented"),
+        sessionResumption: capability("unsupported", "documented"),
+        inputTranscription: capability("supported", "documented"),
+        outputTranscription: capability("supported", "documented"),
+        activityDetection: capability("supported", "documented"),
+        interruption: capability("supported", "documented"),
         localInference: capability("unsupported", "documented"),
       },
       "unknown",

@@ -22,14 +22,16 @@ import {
   InvalidRequestError,
   ResourceExhaustedError,
   TimeoutError,
+  UnsupportedCapabilityError,
 } from "../errors/sdk-error.js";
 import { BoundedAsyncQueue } from "../streaming/bounded-queue.js";
 import type { RealtimeConnection, RealtimePayload, RealtimeTransportFrame } from "../transport/realtime.js";
 import {
   audioFormatForInput,
   BoundedAudioBuffer,
+  computeAudioDurationMs,
   DEFAULT_INPUT_AUDIO_MIME,
-  validatePcmChunk,
+  validateAudioChunk,
 } from "./media.js";
 import { RealtimeRecoveryPolicy } from "./recovery.js";
 
@@ -45,14 +47,18 @@ export interface RealtimeProtocolDriver {
     readonly signal: AbortSignal;
   }): Promise<RealtimeConnection>;
   encodeSetup(config: RealtimeSessionConfig, resumptionHandle?: string): RealtimePayload;
-  encodeText(text: string, turnComplete: boolean): RealtimePayload;
-  encodeRealtimeText(text: string): RealtimePayload;
+  encodeText(text: string, turnComplete: boolean): RealtimePayload | readonly RealtimePayload[];
+  encodeRealtimeText(text: string): RealtimePayload | readonly RealtimePayload[];
   encodeAudio(chunk: Uint8Array, mimeType: string): RealtimePayload;
   encodeActivityStart(): RealtimePayload;
   encodeActivityEnd(): RealtimePayload;
   encodeAudioStreamEnd(): RealtimePayload;
-  encodeToolResponses(responses: readonly RealtimeToolResponse[]): RealtimePayload;
+  encodeToolResponses(responses: readonly RealtimeToolResponse[]): RealtimePayload | readonly RealtimePayload[];
   encodeInterrupt?(): RealtimePayload | undefined;
+  encodeCancelResponse?(responseId?: string): RealtimePayload | undefined;
+  encodeTruncateAudio?(itemId: string, contentIndex: number, audioEndMs: number): RealtimePayload | undefined;
+  encodeDeleteItem?(itemId: string): RealtimePayload | undefined;
+  encodeSessionUpdate?(patch: Partial<RealtimeSessionConfig>): RealtimePayload | undefined;
   decodeFrame(
     frame: RealtimeTransportFrame,
     context: { readonly generationId: string },
@@ -68,7 +74,11 @@ type OutboundItem =
   | { readonly kind: "activity_start" }
   | { readonly kind: "activity_end" }
   | { readonly kind: "audio_stream_end" }
-  | { readonly kind: "tool_response"; readonly responses: readonly RealtimeToolResponse[] };
+  | { readonly kind: "tool_response"; readonly responses: readonly RealtimeToolResponse[] }
+  | { readonly kind: "cancel_response"; readonly responseId?: string }
+  | { readonly kind: "truncate_audio"; readonly itemId: string; readonly contentIndex: number; readonly audioEndMs: number }
+  | { readonly kind: "delete_item"; readonly itemId: string }
+  | { readonly kind: "session_update"; readonly patch: Partial<RealtimeSessionConfig> };
 
 interface Deferred<T> {
   readonly promise: Promise<T>;
@@ -118,6 +128,8 @@ export class ManagedRealtimeSession implements RealtimeSessionBoundary {
   private currentResumed = false;
   private currentContinuity: RealtimeSessionContinuity = "original";
   private reconnectAttempts = 0;
+  private activeResponseId: string | undefined;
+  private playedAudioMs = 0;
   private recoveryStartedAt = 0;
   private recovering = false;
   private awaitingReconnectSetup = false;
@@ -261,8 +273,9 @@ export class ManagedRealtimeSession implements RealtimeSessionBoundary {
     const streamId = chunk instanceof Uint8Array ? "default" : (chunk.streamId ?? "default");
     const seq = chunk instanceof Uint8Array ? undefined : chunk.sequence;
 
-    validatePcmChunk(rawBytes, "Realtime audio chunk", this.driver.providerId);
-    const format = audioFormatForInput(rawMime ?? DEFAULT_INPUT_AUDIO_MIME, this.driver.providerId);
+    const effectiveMime = rawMime ?? this.config.speech?.inputAudioMimeType ?? DEFAULT_INPUT_AUDIO_MIME;
+    validateAudioChunk(rawBytes, effectiveMime, "Realtime audio chunk", this.driver.providerId);
+    const format = audioFormatForInput(effectiveMime, this.driver.providerId);
 
     if (seq !== undefined) {
       const expected = this.sequences.get(streamId) ?? 0;
@@ -378,6 +391,84 @@ export class ManagedRealtimeSession implements RealtimeSessionBoundary {
     };
   }
 
+  async cancelResponse(responseId?: string): Promise<void> {
+    this.assertOpenForInput();
+    if (this.driver.encodeCancelResponse === undefined) {
+      throw new UnsupportedCapabilityError(
+        `Provider "${this.driver.providerId}" does not support response cancellation`,
+        { providerId: this.driver.providerId, stage: "validation" },
+      );
+    }
+    this.enqueueInput({
+      kind: "cancel_response",
+      ...(responseId === undefined ? {} : { responseId }),
+    });
+    this.startPump();
+  }
+
+  async truncateAudio(itemId: string, contentIndex: number, audioEndMs: number): Promise<void> {
+    this.assertOpenForInput();
+    if (this.driver.encodeTruncateAudio === undefined) {
+      throw new UnsupportedCapabilityError(
+        `Provider "${this.driver.providerId}" does not support conversation item audio truncation`,
+        { providerId: this.driver.providerId, stage: "validation" },
+      );
+    }
+    if (itemId.trim().length === 0 || !Number.isInteger(contentIndex) || contentIndex < 0 || !Number.isFinite(audioEndMs) || audioEndMs < 0) {
+      throw new InvalidRequestError("truncateAudio requires valid itemId, non-negative integer contentIndex, and non-negative audioEndMs", {
+        providerId: this.driver.providerId,
+        stage: "validation",
+      });
+    }
+    this.enqueueInput({
+      kind: "truncate_audio",
+      itemId,
+      contentIndex,
+      audioEndMs: Math.round(audioEndMs),
+    });
+    this.startPump();
+  }
+
+  async deleteItem(itemId: string): Promise<void> {
+    this.assertOpenForInput();
+    if (this.driver.encodeDeleteItem === undefined) {
+      throw new UnsupportedCapabilityError(
+        `Provider "${this.driver.providerId}" does not support conversation item deletion`,
+        { providerId: this.driver.providerId, stage: "validation" },
+      );
+    }
+    if (itemId.trim().length === 0) {
+      throw new InvalidRequestError("deleteItem requires a non-empty itemId", {
+        providerId: this.driver.providerId,
+        stage: "validation",
+      });
+    }
+    this.enqueueInput({ kind: "delete_item", itemId });
+    this.startPump();
+  }
+
+  async updateSession(patch: Partial<RealtimeSessionConfig>): Promise<void> {
+    this.assertOpenForInput();
+    if (this.driver.encodeSessionUpdate === undefined) {
+      throw new UnsupportedCapabilityError(
+        `Provider "${this.driver.providerId}" does not support live session updates`,
+        { providerId: this.driver.providerId, stage: "validation" },
+      );
+    }
+    this.enqueueInput({ kind: "session_update", patch });
+    this.startPump();
+  }
+
+  recordAudioPlayback(durationMs: number): void {
+    if (Number.isFinite(durationMs) && durationMs > 0) {
+      this.playedAudioMs += durationMs;
+    }
+  }
+
+  getPlayedAudioMs(): number {
+    return this.playedAudioMs;
+  }
+
   async close(reason = "Normal closure"): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -464,7 +555,13 @@ export class ManagedRealtimeSession implements RealtimeSessionBoundary {
           break;
         }
         const payload = this.encodeOutbound(item);
-        await conn.send(payload);
+        if (Array.isArray(payload)) {
+          for (const frame of payload) {
+            await conn.send(frame);
+          }
+        } else {
+          await conn.send(payload as RealtimePayload);
+        }
       }
     } catch (err) {
       if (!this.closed && !this.closing) {
@@ -478,7 +575,7 @@ export class ManagedRealtimeSession implements RealtimeSessionBoundary {
     }
   }
 
-  private encodeOutbound(item: OutboundItem): RealtimePayload {
+  private encodeOutbound(item: OutboundItem): RealtimePayload | readonly RealtimePayload[] {
     switch (item.kind) {
       case "text":
         return this.driver.encodeText(item.text, item.turnComplete);
@@ -494,6 +591,46 @@ export class ManagedRealtimeSession implements RealtimeSessionBoundary {
         return this.driver.encodeAudioStreamEnd();
       case "tool_response":
         return this.driver.encodeToolResponses(item.responses);
+      case "cancel_response": {
+        const payload = this.driver.encodeCancelResponse?.(item.responseId ?? this.activeResponseId);
+        if (payload === undefined) {
+          throw new UnsupportedCapabilityError(
+            `Provider "${this.driver.providerId}" does not support response cancellation`,
+            { providerId: this.driver.providerId, stage: "request" },
+          );
+        }
+        return payload;
+      }
+      case "truncate_audio": {
+        const payload = this.driver.encodeTruncateAudio?.(item.itemId, item.contentIndex, item.audioEndMs);
+        if (payload === undefined) {
+          throw new UnsupportedCapabilityError(
+            `Provider "${this.driver.providerId}" does not support conversation item audio truncation`,
+            { providerId: this.driver.providerId, stage: "request" },
+          );
+        }
+        return payload;
+      }
+      case "delete_item": {
+        const payload = this.driver.encodeDeleteItem?.(item.itemId);
+        if (payload === undefined) {
+          throw new UnsupportedCapabilityError(
+            `Provider "${this.driver.providerId}" does not support conversation item deletion`,
+            { providerId: this.driver.providerId, stage: "request" },
+          );
+        }
+        return payload;
+      }
+      case "session_update": {
+        const payload = this.driver.encodeSessionUpdate?.(item.patch);
+        if (payload === undefined) {
+          throw new UnsupportedCapabilityError(
+            `Provider "${this.driver.providerId}" does not support live session updates`,
+            { providerId: this.driver.providerId, stage: "request" },
+          );
+        }
+        return payload;
+      }
     }
   }
 
@@ -617,6 +754,9 @@ export class ManagedRealtimeSession implements RealtimeSessionBoundary {
         return;
       }
       case "text_delta":
+        if (event.generationId !== this.currentGenId) {
+          return;
+        }
         this.setActivityState(event.thought === true ? "model_thinking" : "model_responding");
         this.emitEvent(event);
         return;
@@ -625,14 +765,54 @@ export class ManagedRealtimeSession implements RealtimeSessionBoundary {
         if (event.generationId !== this.currentGenId) {
           return;
         }
+        const prevDropped = this.audioBuffer.droppedCount;
         this.audioBuffer.push({
           data: event.data,
           mimeType: event.mimeType,
           generationId: event.generationId,
         });
+        if (this.audioBuffer.droppedCount > prevDropped) {
+          this.emitEvent({
+            type: "audio_dropped",
+            droppedChunks: this.audioBuffer.droppedCount - prevDropped,
+            droppedBytes: event.data.byteLength,
+          });
+        }
         // Consume immediately after accounting so buffer stays bounded to consumer pace
         this.audioBuffer.shift();
         this.setActivityState("model_responding");
+        const durationMs = event.durationMs ?? computeAudioDurationMs(event.data.byteLength, event.format);
+        this.emitEvent({
+          ...event,
+          durationMs,
+        });
+        return;
+      }
+      case "vad_speech_started":
+        this.setActivityState("user_speaking");
+        this.emitEvent(event);
+        return;
+      case "vad_speech_stopped":
+        this.setActivityState("listening");
+        this.emitEvent(event);
+        return;
+      case "response_created":
+        this.activeResponseId = event.responseId;
+        this.playedAudioMs = 0;
+        this.setActivityState("model_responding");
+        this.emitEvent(event);
+        return;
+      case "response_done": {
+        if (event.generationId !== this.currentGenId) {
+          return;
+        }
+        if (event.responseId === undefined || event.responseId === this.activeResponseId) {
+          this.activeResponseId = undefined;
+        }
+        const nextGen = `gen_${randomUUID()}`;
+        this.currentGenId = nextGen;
+        this.audioBuffer.advanceGeneration(nextGen);
+        this.setActivityState("listening");
         this.emitEvent(event);
         return;
       }
@@ -644,6 +824,7 @@ export class ManagedRealtimeSession implements RealtimeSessionBoundary {
         const prevGen = this.currentGenId;
         const nextGen = `gen_${randomUUID()}`;
         this.currentGenId = nextGen;
+        this.activeResponseId = undefined;
         const cleared = this.audioBuffer.advanceGeneration(nextGen);
         this.setActivityState("interrupted");
         this.emitEvent({
@@ -657,6 +838,7 @@ export class ManagedRealtimeSession implements RealtimeSessionBoundary {
       case "turn_complete": {
         const nextGen = `gen_${randomUUID()}`;
         this.currentGenId = nextGen;
+        this.activeResponseId = undefined;
         this.audioBuffer.advanceGeneration(nextGen);
         this.setActivityState("listening");
         this.emitEvent(event);
@@ -674,7 +856,11 @@ export class ManagedRealtimeSession implements RealtimeSessionBoundary {
         return;
       }
       case "error":
-        this.handleConnectionFailure(event.error);
+        if (event.fatal) {
+          this.handleConnectionFailure(event.error);
+        } else {
+          this.emitEvent(event);
+        }
         return;
       default:
         this.emitEvent(event);

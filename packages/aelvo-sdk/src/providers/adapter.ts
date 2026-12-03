@@ -30,6 +30,7 @@ export interface ProviderAdapterInstance {
   stream(request: InferenceRequest): InferenceStream;
   embed?(request: EmbeddingRequest): Promise<EmbeddingResponse>;
   rerank?(request: RerankRequest): Promise<RerankResponse>;
+  countTokens?(request: InferenceRequest): Promise<{ readonly totalTokens: number }>;
   discoverModels?(): Promise<readonly ModelMetadata[]>;
   connectRealtime?(config: RealtimeSessionConfig): Promise<RealtimeSessionBoundary>;
   close?(): Promise<void> | void;

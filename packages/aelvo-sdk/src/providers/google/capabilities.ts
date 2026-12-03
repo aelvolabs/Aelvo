@@ -72,6 +72,20 @@ const KNOWN_BASELINES: ReadonlyMap<string, GeminiCatalogBaseline> = new Map([
       maxOutputTokens: 0,
     },
   ],
+  [
+    "text-embedding-004",
+    {
+      modelId: "text-embedding-004",
+      thinking: "unsupported",
+      functionCalling: "unsupported",
+      structuredOutputs: "unsupported",
+      searchGrounding: "unsupported",
+      imageInput: "unsupported",
+      audioInput: "unsupported",
+      maxInputTokens: 2_048,
+      maxOutputTokens: 0,
+    },
+  ],
 ]);
 
 export function getGoogleCapabilities(
@@ -86,7 +100,7 @@ export function getGoogleCapabilities(
         functionCalling: capability("supported", "documented"),
         parallelFunctionCalling: capability("supported", "documented"),
         structuredOutputs: capability("supported", "documented"),
-        embeddings: capability("unsupported", "declared", "Deferred to embeddings module"),
+        embeddings: capability("supported", "documented"),
         realtimeSessions: capability("supported", "documented"),
         audioInput: capability("supported", "documented"),
         audioOutput: capability("supported", "documented"),
@@ -129,8 +143,13 @@ export function getGoogleCapabilities(
 
   const baseline = KNOWN_BASELINES.get(normalized);
 
+  const isEmbeddingModel =
+    baseline?.modelId === "gemini-embedding-001" ||
+    baseline?.modelId === "text-embedding-004" ||
+    methods?.includes("embedContent") === true ||
+    methods?.includes("batchEmbedContents") === true;
   const evidence: VerificationEvidence = discovered !== undefined ? "discovered" : baseline !== undefined ? "documented" : "declared";
-  const supportsGenerate = methods === undefined ? (baseline?.modelId === "gemini-embedding-001" ? false : undefined) : methods.includes("generateContent");
+  const supportsGenerate = methods === undefined ? (isEmbeddingModel ? false : undefined) : methods.includes("generateContent");
   const supportsStream = methods === undefined ? supportsGenerate : methods.includes("streamGenerateContent") || methods.includes("generateContent");
 
   if (baseline === undefined && discovered === undefined) {
@@ -176,8 +195,12 @@ export function getGoogleCapabilities(
             : capability("unknown", evidence),
       imageInput: baseline ? capability(baseline.imageInput, "documented") : capability("unknown", evidence),
       audioInput: baseline ? capability(baseline.audioInput, "documented") : capability("unknown", evidence),
-      embeddings: capability("unsupported", "declared", "Deferred to embeddings module"),
-      realtimeSessions: capability("unsupported", "declared", "Deferred to realtime module"),
+      embeddings: isEmbeddingModel
+        ? capability("supported", evidence)
+        : baseline !== undefined || methods !== undefined
+          ? capability("unsupported", evidence)
+          : capability("unknown", evidence),
+      realtimeSessions: capability("unsupported", "declared"),
       localInference: capability("unsupported", "documented"),
       limits,
     },

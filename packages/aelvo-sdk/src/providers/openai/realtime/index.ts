@@ -1,0 +1,41 @@
+export {
+  computeOpenAIAudioDurationMs,
+  decodeOpenAIRealtimeAudioBase64,
+  encodeOpenAIRealtimeAudioBase64,
+  formatFromOpenAIWire,
+  OPENAI_REALTIME_DEFAULT_AUDIO_MIME,
+  OPENAI_REALTIME_PCM_SAMPLE_RATE,
+  parseOpenAIRealtimeAudioFormat,
+  toOpenAIBetaAudioFormat,
+  toOpenAIGaAudioFormat,
+  validateOpenAIRealtimeAudioChunk,
+  type OpenAIRealtimeBetaAudioFormat,
+  type OpenAIRealtimeGaAudioFormat,
+} from "./audio.js";
+export {
+  isOpenAIRealtimeModel,
+  OPENAI_REALTIME_DEFAULT_MODEL,
+  OPENAI_REALTIME_MODELS,
+  validateOpenAIRealtimeSessionConfig,
+} from "./capabilities.js";
+export {
+  buildOpenAIRealtimeSessionUpdate,
+  buildOpenAIRealtimeWsUrl,
+  createOpenAIRealtimeProtocolState,
+  encodeOpenAIRealtimeAudioAppend,
+  encodeOpenAIRealtimeAudioClear,
+  encodeOpenAIRealtimeAudioCommit,
+  encodeOpenAIRealtimeDeleteItem,
+  encodeOpenAIRealtimeResponseCancel,
+  encodeOpenAIRealtimeResponseCreate,
+  encodeOpenAIRealtimeText,
+  encodeOpenAIRealtimeToolResponses,
+  encodeOpenAIRealtimeTruncateAudio,
+  MAX_REALTIME_TOOL_ARGUMENTS_BYTES,
+  normalizeOpenAIRealtimeServerMessage,
+  OPENAI_REALTIME_DEFAULT_WS_ORIGIN,
+  OPENAI_REALTIME_DEFAULT_WS_PATH,
+  type OpenAIRealtimeProtocolState,
+  type OpenAIRealtimeProtocolVersion,
+} from "./protocol.js";
+export { connectOpenAIRealtimeSession, type OpenAIRealtimeConnectParams } from "./adapter.js";

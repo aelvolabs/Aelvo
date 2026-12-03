@@ -8,6 +8,15 @@ export {
   supportsGoogleSearchGrounding,
   toGoogleModelMetadata,
 } from "./capabilities.js";
+export {
+  executeGoogleCountTokens,
+  executeGoogleEmbeddings,
+  type GeminiBatchEmbedContentsResponseWire,
+  type GeminiContentEmbeddingWire,
+  type GeminiCountTokensResponseWire,
+  type GeminiEmbedContentResponseWire,
+  type GoogleTokenCountResult,
+} from "./embeddings.js";
 export { normalizeGoogleApiError, normalizeThrownGoogleError } from "./errors.js";
 export {
   buildGeminiRequestBody,

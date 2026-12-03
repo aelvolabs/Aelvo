@@ -16,4 +16,5 @@ export {
   type OpenAIModelsListResponse,
   type OpenAIUsageWire,
 } from "./protocol.js";
+export * from "./realtime/index.js";
 export * from "./responses/index.js";

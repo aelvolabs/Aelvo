@@ -107,6 +107,7 @@ export interface EmbeddingRequest {
   readonly taskType?: string;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
+  readonly extensions?: Readonly<Record<string, unknown>>;
 }
 
 export interface EmbeddingVector {

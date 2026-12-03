@@ -1,6 +1,8 @@
 import { assertValidCredential, extractCredentialSecrets } from "../../auth/credentials.js";
 import type { ModelMetadata, ProviderCapabilities } from "../../contracts/capabilities.js";
 import type {
+  EmbeddingRequest,
+  EmbeddingResponse,
   InferenceRequest,
   InferenceResponse,
   InferenceStream,
@@ -11,6 +13,11 @@ import { validateTrustedEndpoint } from "../../transport/endpoint.js";
 import type { RealtimeTransport } from "../../transport/realtime.js";
 import type { ProviderAdapterContext, ProviderAdapterFactory, ProviderAdapterInstance } from "../adapter.js";
 import { getGoogleCapabilities, toGoogleModelMetadata } from "./capabilities.js";
+import {
+  executeGoogleCountTokens,
+  executeGoogleEmbeddings,
+  type GoogleTokenCountResult,
+} from "./embeddings.js";
 import { normalizeGoogleApiError } from "./errors.js";
 import {
   buildGeminiRequestBody,
@@ -49,7 +56,7 @@ export function createGoogleAdapter(options: GoogleAdapterOptions = {}): Provide
         ));
 
       const resolveHeaders = async (
-        operation: "generate" | "stream" | "discover_models",
+        operation: "generate" | "stream" | "embed" | "discover_models",
         forceRefresh = false,
       ): Promise<{
         readonly headers: Readonly<Record<string, string>>;
@@ -142,6 +149,38 @@ export function createGoogleAdapter(options: GoogleAdapterOptions = {}): Provide
             resolveHeaders: () => resolveHeaders("stream"),
             ...(context.telemetry === undefined ? {} : { telemetry: context.telemetry }),
           });
+        },
+
+        async embed(request: EmbeddingRequest): Promise<EmbeddingResponse> {
+          const { secrets } = await resolveHeaders("embed");
+          try {
+            return await executeGoogleEmbeddings({
+              providerId: context.providerId,
+              request,
+              endpoint,
+              http: context.http,
+              resolveHeaders: () => resolveHeaders("embed"),
+              ...(context.telemetry === undefined ? {} : { telemetry: context.telemetry }),
+            });
+          } catch (err) {
+            return reclassifyIfHttp(err, secrets);
+          }
+        },
+
+        async countTokens(request: InferenceRequest): Promise<GoogleTokenCountResult> {
+          const { secrets } = await resolveHeaders("generate");
+          try {
+            return await executeGoogleCountTokens({
+              providerId: context.providerId,
+              request,
+              endpoint,
+              http: context.http,
+              resolveHeaders: () => resolveHeaders("generate"),
+              ...(context.telemetry === undefined ? {} : { telemetry: context.telemetry }),
+            });
+          } catch (err) {
+            return reclassifyIfHttp(err, secrets);
+          }
         },
 
         async connectRealtime(config: RealtimeSessionConfig): Promise<RealtimeSessionBoundary> {

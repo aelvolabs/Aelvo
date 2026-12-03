@@ -50,6 +50,21 @@ export class NdjsonDecoder<T = unknown> {
     return out;
   }
 
+  private appendSegment(segment: string): void {
+    if (segment.length === 0) return;
+    this.lineBytes += Buffer.byteLength(segment, "utf8");
+    if (this.lineBytes > this.maxRecordBytes) {
+      throw new InvalidProtocolResponseError(
+        `NDJSON record exceeded ${this.maxRecordBytes} bytes`,
+        {
+          ...(this.providerId === undefined ? {} : { providerId: this.providerId }),
+          stage: "stream_parse",
+        },
+      );
+    }
+    this.lineBuffer = this.lineBuffer.length === 0 ? segment : this.lineBuffer + segment;
+  }
+
   private consumeText(text: string): T[] {
     const out: T[] = [];
     let i = 0;
@@ -61,29 +76,40 @@ export class NdjsonDecoder<T = unknown> {
     }
 
     while (i < text.length) {
-      const ch = text[i]!;
-      if (ch === "\n") {
-        const recordText = this.lineBuffer.replace(/\r$/, "").trim();
+      const nl = text.indexOf("\n", i);
+      if (nl === -1) {
+        this.appendSegment(text.slice(i));
+        break;
+      }
+
+      const segment = text.slice(i, nl);
+      let rawLine: string;
+      if (this.lineBuffer.length === 0) {
+        if (segment.length > 0) {
+          const segBytes = Buffer.byteLength(segment, "utf8");
+          if (segBytes > this.maxRecordBytes) {
+            throw new InvalidProtocolResponseError(
+              `NDJSON record exceeded ${this.maxRecordBytes} bytes`,
+              {
+                ...(this.providerId === undefined ? {} : { providerId: this.providerId }),
+                stage: "stream_parse",
+              },
+            );
+          }
+        }
+        rawLine = segment;
+      } else {
+        this.appendSegment(segment);
+        rawLine = this.lineBuffer;
         this.lineBuffer = "";
         this.lineBytes = 0;
-        if (recordText.length > 0) {
-          out.push(this.parseRecord(recordText));
-        }
-        i++;
-        continue;
       }
-      this.lineBytes += Buffer.byteLength(ch, "utf8");
-      if (this.lineBytes > this.maxRecordBytes) {
-        throw new InvalidProtocolResponseError(
-          `NDJSON record exceeded ${this.maxRecordBytes} bytes`,
-          {
-            ...(this.providerId === undefined ? {} : { providerId: this.providerId }),
-            stage: "stream_parse",
-          },
-        );
+
+      const recordText = rawLine.replace(/\r$/, "").trim();
+      if (recordText.length > 0) {
+        out.push(this.parseRecord(recordText));
       }
-      this.lineBuffer += ch;
-      i++;
+      i = nl + 1;
     }
 
     return out;

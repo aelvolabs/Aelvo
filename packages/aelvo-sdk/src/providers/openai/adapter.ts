@@ -7,8 +7,10 @@ import type {
   InferenceResponse,
   InferenceStream,
 } from "../../contracts/inference.js";
+import type { RealtimeSessionBoundary, RealtimeSessionConfig } from "../../contracts/realtime.js";
 import { InvalidConfigError } from "../../errors/sdk-error.js";
 import { validateTrustedEndpoint } from "../../transport/endpoint.js";
+import type { RealtimeTransport } from "../../transport/realtime.js";
 import type {
   ProviderAdapterContext,
   ProviderAdapterFactory,
@@ -26,12 +28,19 @@ import { streamOpenAIChatCompletion } from "./chat/streaming.js";
 import { executeOpenAIEmbeddings } from "./embeddings.js";
 import { OPENAI_DEFAULT_BASE_URL } from "./protocol.js";
 import {
+  connectOpenAIRealtimeSession,
+  type OpenAIRealtimeProtocolVersion,
+} from "./realtime/index.js";
+import {
   executeOpenAIResponsesGenerate,
   streamOpenAIResponsesGenerate,
 } from "./responses/client.js";
 
 export interface OpenAIAdapterOptions {
   readonly baseUrl?: string;
+  readonly realtimeBaseUrl?: string;
+  readonly realtimeProtocolVersion?: OpenAIRealtimeProtocolVersion;
+  readonly realtimeTransport?: RealtimeTransport;
   readonly apiMode?: "chat" | "responses";
   readonly organization?: string;
   readonly project?: string;
@@ -197,6 +206,24 @@ export function createOpenAIAdapter(options: OpenAIAdapterOptions = {}): Provide
             endpoint,
             http: context.http,
             resolveHeaders: () => resolveHeaders("discover_models"),
+            ...(context.telemetry === undefined ? {} : { telemetry: context.telemetry }),
+          });
+        },
+
+        async connectRealtime(config: RealtimeSessionConfig): Promise<RealtimeSessionBoundary> {
+          return await connectOpenAIRealtimeSession({
+            config,
+            providerId: context.providerId,
+            ...(context.credentials === undefined ? {} : { credentials: context.credentials }),
+            ...(options.realtimeBaseUrl === undefined ? {} : { baseUrl: options.realtimeBaseUrl }),
+            ...(options.realtimeProtocolVersion === undefined
+              ? {}
+              : { protocolVersion: options.realtimeProtocolVersion }),
+            ...(options.realtimeTransport === undefined
+              ? {}
+              : { transport: options.realtimeTransport }),
+            ...(options.organization === undefined ? {} : { organization: options.organization }),
+            ...(options.project === undefined ? {} : { project: options.project }),
             ...(context.telemetry === undefined ? {} : { telemetry: context.telemetry }),
           });
         },

@@ -1,3 +1,4 @@
+import type { InferenceResponse, InferenceStream, StreamEvent } from "../../contracts/inference.js";
 import { CancellationError, ResourceExhaustedError, TimeoutError } from "../../errors/sdk-error.js";
 
 export interface LocalConcurrencyOptions {
@@ -38,7 +39,7 @@ export class LocalConcurrencyLimiter {
     return this.queue.length;
   }
 
-  async run<T>(fn: () => Promise<T>, signal?: AbortSignal, providerId = "local"): Promise<T> {
+  async acquire(signal?: AbortSignal, providerId = "local"): Promise<() => void> {
     if (signal?.aborted) {
       throw new CancellationError("Local inference request cancelled before admission", {
         providerId,
@@ -101,9 +102,10 @@ export class LocalConcurrencyLimiter {
       this.active += 1;
     }
 
-    try {
-      return await fn();
-    } finally {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
       this.active -= 1;
       const next = this.queue.shift();
       if (next !== undefined) {
@@ -111,6 +113,66 @@ export class LocalConcurrencyLimiter {
         next.cleanupAbort?.();
         next.resolve();
       }
+    };
+  }
+
+  async run<T>(fn: () => Promise<T>, signal?: AbortSignal, providerId = "local"): Promise<T> {
+    const release = await this.acquire(signal, providerId);
+    try {
+      return await fn();
+    } finally {
+      release();
     }
+  }
+
+  wrapStream(
+    factory: () => InferenceStream,
+    signal?: AbortSignal,
+    providerId = "local",
+  ): InferenceStream {
+    const limiter = this;
+    const localAbort = new AbortController();
+    const combinedSignal =
+      signal === undefined ? localAbort.signal : AbortSignal.any([signal, localAbort.signal]);
+    let innerStream: InferenceStream | undefined;
+    let resolveResponse!: (res: InferenceResponse) => void;
+    let rejectResponse!: (err: unknown) => void;
+    const responsePromise = new Promise<InferenceResponse>((res, rej) => {
+      resolveResponse = res;
+      rejectResponse = rej;
+    });
+    void responsePromise.catch(() => undefined);
+
+    return {
+      async *[Symbol.asyncIterator](): AsyncIterator<StreamEvent> {
+        let release: (() => void) | undefined;
+        let iterator: AsyncIterator<StreamEvent> | undefined;
+        try {
+          release = await limiter.acquire(combinedSignal, providerId);
+          innerStream = factory();
+          innerStream.response.then(resolveResponse, rejectResponse);
+          iterator = innerStream[Symbol.asyncIterator]();
+          while (true) {
+            const next = await iterator.next();
+            if (next.done) break;
+            yield next.value;
+          }
+        } catch (err) {
+          rejectResponse(err);
+          throw err;
+        } finally {
+          try {
+            await iterator?.return?.();
+          } finally {
+            release?.();
+          }
+        }
+      },
+      response: responsePromise,
+      abort(reason?: string): void {
+        localAbort.abort(reason);
+        innerStream?.abort(reason);
+      },
+    };
   }
 }
