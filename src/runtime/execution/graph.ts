@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { AelvoError } from "../../shared/errors/index.js";
+import type { SubBudgetAllocator } from "./sub-budget.js";
 
 /**
  * General-purpose execution graph ported from runtime_next/models and
@@ -227,6 +228,10 @@ export interface NodeInit {
   retryBudget?: number;
   outputContract?: OutputContract;
   danger?: Danger;
+  estimatedSteps?: number;
+  estimatedDurationMs?: number;
+  priority?: number;
+  metadata?: Record<string, unknown>;
 }
 
 export interface NodeHistoryEntry {
@@ -252,6 +257,10 @@ export class NodeDefinition {
   retryCount = 0;
   readonly outputContract: OutputContract;
   readonly danger: Danger;
+  estimatedSteps: number;
+  estimatedDurationMs: number;
+  priority: number;
+  metadata: Record<string, unknown>;
   readonly history: NodeHistoryEntry[] = [];
   startedAt: string | null = null;
   endedAt: string | null = null;
@@ -268,6 +277,10 @@ export class NodeDefinition {
     this.retryBudget = init.retryBudget ?? this.retryPolicy.maxRetries + 1;
     this.outputContract = init.outputContract ?? new OutputContract();
     this.danger = init.danger ?? "safe";
+    this.estimatedSteps = Math.max(1, init.estimatedSteps ?? 1);
+    this.estimatedDurationMs = Math.max(1, init.estimatedDurationMs ?? 100);
+    this.priority = init.priority ?? 0;
+    this.metadata = init.metadata ?? {};
   }
 
   transition(to: NodeState, reason = ""): void {
@@ -423,7 +436,7 @@ const EdgeSnapshotSchema = z.object({
     conditionType: z.enum(["unconditional", "output_matches", "field_comparison", "status_is"]),
     fieldPath: z.string(),
     operator: z.string(),
-    value: z.unknown(),
+    value: z.unknown().optional(),
   }),
   transformer: z.record(z.string(), z.string()),
 });
@@ -444,12 +457,25 @@ export type GraphSnapshot = z.infer<typeof GraphSnapshotSchema>;
  * appending the unsorted remainder and later reporting unexecuted nodes as
  * complete.
  */
+export interface GraphMutationRecord {
+  readonly version: number;
+  readonly kind: "inject_node" | "replace_subgraph" | "custom";
+  readonly reason: string;
+  readonly at: string;
+}
+
 export class ExecutionGraph {
   readonly id: string;
   taskDescription: string;
   totalBudget: number;
+  private _version = 0;
+  readonly mutationHistory: GraphMutationRecord[] = [];
   private readonly nodes = new Map<string, NodeDefinition>();
   private readonly edges: GraphEdge[] = [];
+
+  get version(): number {
+    return this._version;
+  }
 
   constructor(id: string, taskDescription = "", totalBudget = 30) {
     if (id.trim().length === 0) throw new AelvoError("TASK_INVALID", "Graph id is required");
@@ -565,21 +591,157 @@ export class ExecutionGraph {
 
   calculateCriticalPath(): string[] {
     const sorted = this.topologicalSort();
-    const longest = new Map<string, string[]>();
+    const longest = new Map<string, { weight: number; path: string[] }>();
     for (const id of sorted) {
+      const node = this.requireNode(id);
+      const weight = Math.max(1, node.estimatedDurationMs);
       const dependencies = this.dependencyIds(id);
       if (dependencies.length === 0) {
-        longest.set(id, [id]);
+        longest.set(id, { weight, path: [id] });
         continue;
       }
-      let best: string[] = [];
+      let best: { weight: number; path: string[] } = { weight: 0, path: [] };
       for (const dependency of dependencies) {
-        const candidate = longest.get(dependency) ?? [];
-        if (candidate.length > best.length) best = candidate;
+        const candidate = longest.get(dependency) ?? { weight: 0, path: [] };
+        if (candidate.weight > best.weight || (candidate.weight === best.weight && candidate.path.length > best.path.length)) {
+          best = candidate;
+        }
       }
-      longest.set(id, [...best, id]);
+      longest.set(id, { weight: best.weight + weight, path: [...best.path, id] });
     }
-    return [...longest.values()].reduce<string[]>((best, candidate) => (candidate.length > best.length ? candidate : best), []);
+    let overall: { weight: number; path: string[] } = { weight: 0, path: [] };
+    for (const candidate of longest.values()) {
+      if (candidate.weight > overall.weight || (candidate.weight === overall.weight && candidate.path.length > overall.path.length)) {
+        overall = candidate;
+      }
+    }
+    return overall.path;
+  }
+
+  /**
+   * Computes remaining critical-path duration CP(v) = d(v) + max_{u in succ(v)} CP(u)
+   * for every node in reverse topological order.
+   */
+  computeRemainingCriticalPathLengths(): Map<string, number> {
+    const sorted = this.topologicalSort();
+    const cp = new Map<string, number>();
+    for (let i = sorted.length - 1; i >= 0; i -= 1) {
+      const id = sorted[i]!;
+      const node = this.requireNode(id);
+      const d = Math.max(1, node.estimatedDurationMs);
+      let maxSucc = 0;
+      for (const succId of this.dependentIds(id)) {
+        const succCp = cp.get(succId) ?? 0;
+        if (succCp > maxSucc) maxSucc = succCp;
+      }
+      cp.set(id, d + maxSucc);
+    }
+    return cp;
+  }
+
+  /**
+   * Atomically inject a recovery or remediation node into the graph, validating
+   * expectedVersion and DAG acyclicity before committing.
+   */
+  injectNode(
+    node: NodeDefinition,
+    dependencies: readonly string[] = [],
+    expectedVersion?: number,
+    reason = "dynamic node injection",
+  ): void {
+    if (expectedVersion !== undefined && expectedVersion !== this._version) {
+      throw new AelvoError("TASK_TRANSITION_INVALID", `Stale graph version ${expectedVersion} (current ${this._version})`);
+    }
+    if (this.nodes.has(node.id)) {
+      throw new AelvoError("TASK_INVALID", `Duplicate graph node: ${node.id}`);
+    }
+    const addedEdges: GraphEdge[] = [];
+    this.nodes.set(node.id, node);
+    try {
+      for (const dep of dependencies) {
+        addedEdges.push(this.connect(dep, node.id));
+      }
+      this.topologicalSort();
+    } catch (error) {
+      this.nodes.delete(node.id);
+      for (const e of addedEdges) {
+        const idx = this.edges.indexOf(e);
+        if (idx >= 0) this.edges.splice(idx, 1);
+      }
+      throw error;
+    }
+    this._version += 1;
+    this.mutationHistory.push({
+      version: this._version,
+      kind: "inject_node",
+      reason,
+      at: new Date().toISOString(),
+    });
+  }
+
+  /**
+   * Atomically replace a failed/pending node with a localized subgraph, preserving
+   * valid completed upstream outputs and rewiring downstream dependents.
+   */
+  replaceSubgraph(
+    targetNodeId: string,
+    replacementNodes: readonly NodeDefinition[],
+    replacementEdges: readonly { source: string; target: string }[],
+    expectedVersion?: number,
+    reason = "localized subgraph replacement",
+  ): void {
+    if (expectedVersion !== undefined && expectedVersion !== this._version) {
+      throw new AelvoError("TASK_TRANSITION_INVALID", `Stale graph version ${expectedVersion} (current ${this._version})`);
+    }
+    const target = this.requireNode(targetNodeId);
+    if (target.state === "running") {
+      throw new AelvoError("TASK_TRANSITION_INVALID", `Cannot replace running node "${targetNodeId}"`);
+    }
+    if (replacementNodes.length === 0) {
+      throw new AelvoError("TASK_INVALID", "Replacement subgraph must contain at least one node");
+    }
+
+    const prevSnapshot = this.snapshot();
+    const incomingDeps = this.dependencyIds(targetNodeId);
+    const outgoingDeps = this.dependentIds(targetNodeId);
+    const firstRepId = replacementNodes[0]!.id;
+    const lastRepId = replacementNodes[replacementNodes.length - 1]!.id;
+
+    try {
+      this.removeNode(targetNodeId);
+      for (const rn of replacementNodes) {
+        this.addNode(rn);
+      }
+      for (const dep of incomingDeps) {
+        this.connect(dep, firstRepId);
+      }
+      for (const re of replacementEdges) {
+        this.connect(re.source, re.target);
+      }
+      for (const out of outgoingDeps) {
+        this.connect(lastRepId, out);
+        const outNode = this.getNode(out);
+        if (outNode && outNode.state === "blocked") {
+          outNode.transition("pending", "Rewired to replacement subgraph");
+        }
+      }
+      this.topologicalSort();
+    } catch (error) {
+      // Roll back to pre-mutation state on any failure
+      this.nodes.clear();
+      this.edges.length = 0;
+      for (const ns of prevSnapshot.nodes) this.addNode(NodeDefinition.fromSnapshot(ns));
+      for (const es of prevSnapshot.edges) this.addEdge(GraphEdge.fromSnapshot(es));
+      throw error;
+    }
+
+    this._version += 1;
+    this.mutationHistory.push({
+      version: this._version,
+      kind: "replace_subgraph",
+      reason,
+      at: new Date().toISOString(),
+    });
   }
 
   snapshot(): GraphSnapshot {
@@ -626,6 +788,9 @@ export interface GraphExecuteOptions {
   signal?: AbortSignal;
   maxWaves?: number;
   maxConcurrent?: number;
+  schedulingPolicy?: "fifo" | "critical_path";
+  subBudget?: SubBudgetAllocator;
+  onNodeFailed?: (node: NodeDefinition, graph: ExecutionGraph) => Promise<boolean> | boolean;
   onEvent?: (event: GraphEvent) => void;
 }
 
@@ -687,8 +852,8 @@ export class GraphExecutionEngine {
         if (options.maxWaves !== undefined && waves >= options.maxWaves) break;
         waves += 1;
 
-        const ready = this.graph.getReadyNodes(completed);
-        if (ready.length === 0) {
+        const rawReady = this.graph.getReadyNodes(completed);
+        if (rawReady.length === 0) {
           // Nothing runnable: every remaining pending node depends on a node
           // that failed, was blocked or was skipped. Mark it blocked, never
           // "completed".
@@ -701,6 +866,24 @@ export class GraphExecutionEngine {
           break;
         }
 
+        const cpLengths =
+          options.schedulingPolicy === "critical_path"
+            ? this.graph.computeRemainingCriticalPathLengths()
+            : undefined;
+        const critWeight = (c: Criticality): number => (c === "critical" ? 3 : c === "important" ? 2 : 1);
+        const ready =
+          cpLengths !== undefined
+            ? [...rawReady].sort((a, b) => {
+                const na = this.graph.requireNode(a);
+                const nb = this.graph.requireNode(b);
+                const cDiff = critWeight(nb.criticality) - critWeight(na.criticality);
+                if (cDiff !== 0) return cDiff;
+                const cpDiff = (cpLengths.get(b) ?? 0) - (cpLengths.get(a) ?? 0);
+                if (cpDiff !== 0) return cpDiff;
+                return nb.priority - na.priority;
+              })
+            : rawReady;
+
         const limit = Math.max(1, options.maxConcurrent ?? 8);
         let cursor = 0;
         const worker = async (): Promise<void> => {
@@ -710,14 +893,37 @@ export class GraphExecutionEngine {
             const nodeId = ready[idx];
             if (nodeId === undefined) continue;
             const node = this.graph.requireNode(nodeId);
-            if (this.edgeConditionsPass(node)) {
-              this.applyIncomingTransformers(node);
-              await this.runNode(node, context, completed, failed, options);
-            } else {
+            if (!this.edgeConditionsPass(node)) {
               node.transition("skipped", "Incoming edge condition did not match");
               skipped.add(node.id);
+              settled.add(node.id);
+              continue;
             }
-            settled.add(node.id);
+            const budgetRes = options.subBudget?.reserve(node.id, node.criticality, node.estimatedSteps);
+            if (options.subBudget !== undefined && budgetRes === null) {
+              node.transition("skipped", "Sub-budget exhausted for node tier");
+              skipped.add(node.id);
+              settled.add(node.id);
+              continue;
+            }
+            this.applyIncomingTransformers(node);
+            await this.runNode(node, context, completed, failed, options);
+            if (node.state === "completed") {
+              budgetRes?.reconcile(node.estimatedSteps);
+              settled.add(node.id);
+            } else {
+              budgetRes?.reconcile(node.estimatedSteps);
+              if (node.state === "failed" && options.onNodeFailed !== undefined) {
+                const recovered = await options.onNodeFailed(node, this.graph);
+                if (recovered) {
+                  failed.delete(node.id);
+                  const afterState = node.state as NodeState;
+                  if (afterState === "completed") completed.add(node.id);
+                  if (afterState === "pending") continue;
+                }
+              }
+              settled.add(node.id);
+            }
           }
         };
         await Promise.all(Array.from({ length: Math.min(limit, ready.length) }, () => worker()));
@@ -825,7 +1031,7 @@ export class GraphExecutionEngine {
         lastError = error;
         node.retryCount = attempt + 1;
         const message = error instanceof Error ? error.message : String(error);
-        const canRetry = attempt < attempts - 1 && node.retryPolicy.isRetryable(message);
+        const canRetry = attempt < attempts - 1 && node.canRetry() && node.retryPolicy.isRetryable(message);
         if (!canRetry) break;
         node.transition("retrying", message);
         options.onEvent?.({ type: "node.transition", nodeId: node.id, from: "running", to: "retrying", reason: message });

@@ -50,6 +50,7 @@ import { McpManager } from "./mcp/manager.js";
 import { TaskRunner, type TaskRunOutcome } from "./runtime/tasks/task-runner.js";
 import { CheckpointStore } from "./runtime/recovery/checkpoints.js";
 import { RecoveryManager } from "./runtime/recovery/manager.js";
+import { AgentExecutionController } from "./runtime/agent/agent-executor.js";
 import type { RuntimeEvent, RuntimeRequest } from "./shared/contracts/index.js";
 import { AelvoError } from "./shared/errors/index.js";
 
@@ -110,6 +111,7 @@ export class AelvoApplication {
   readonly taskRunner: TaskRunner;
   readonly checkpoints: CheckpointStore;
   readonly recovery: RecoveryManager;
+  readonly agent: AgentExecutionController;
   readonly metrics: RuntimeMetrics;
   readonly health: HealthMonitor;
 
@@ -288,6 +290,13 @@ export class AelvoApplication {
     this.mcp = new McpManager({ registry: this.registry, logger: this.logger });
     this.checkpoints = new CheckpointStore(this.db);
     this.recovery = new RecoveryManager({ checkpoints: this.checkpoints, logger: this.logger });
+    this.agent = new AgentExecutionController({
+      registry: this.registry,
+      executor: this.executor,
+      gateway: this._gateway,
+      checkpoints: this.checkpoints,
+      events: this.events,
+    });
     this.taskRunner = new TaskRunner({
       tasks: this.tasks,
       coordinator: this.coordinator,
