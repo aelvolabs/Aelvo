@@ -66,20 +66,51 @@ export function selectToolsForTask(options: ToolSelectionOptions): ToolSelection
 
   // Conversation / recovery: match objective keywords to tool domains, always keeping core read/search tools
   const lower = objective.toLowerCase();
+  const objTokens = new Set(
+    lower.split(/[^a-z0-9_]+/g).filter((tok) => tok.length >= 2),
+  );
   const wantsFs = /\b(file|dir|folder|read|write|edit|move|path|workspace|code|src|test|find)\b/.test(lower);
   const wantsNet = /\b(web|search|url|http|fetch|internet|news|docs|online)\b/.test(lower);
   const wantsProc = /\b(run|exec|command|build|test|shell|npm|node|cargo)\b/.test(lower);
 
-  const selected = tools.filter((t) => {
+  const builtInSelected = tools.filter((t) => {
+    if (t.name.startsWith("mcp.")) return false;
     if (expanded.has(t.name)) return true;
-    if (t.name === "read_file" || t.name === "list_dir") return true; // Safe baseline read tools
+    if (t.name === "read_file" || t.name === "list_dir") return true;
     if (wantsFs && (t.name.includes("file") || t.name.includes("dir") || t.name.includes("path"))) return true;
-    if (wantsNet && (t.name.includes("search") || t.name.includes("fetch") || t.name.includes("web"))) return true;
+    if (
+      wantsNet &&
+      (t.name.includes("search") || t.name.includes("fetch") || t.name.includes("web") || t.name.includes("url"))
+    ) {
+      return true;
+    }
     if (wantsProc && (t.name.includes("exec") || t.name.includes("process") || t.name.includes("run"))) return true;
-    // If prompt is generic/uncertain, keep all tools rather than risking missing tools
     if (!wantsFs && !wantsNet && !wantsProc) return true;
     return false;
   });
+
+  // Rank MCP external tools by relevance + capability fit - context cost, bounded to top 8
+  const mcpTools = tools.filter((t) => t.name.startsWith("mcp."));
+  const scoredMcp = mcpTools
+    .map((t) => {
+      if (expanded.has(t.name)) return { tool: t, utility: 100 };
+      const text = `${t.name} ${t.description}`.toLowerCase();
+      const tokens = text.split(/[^a-z0-9_]+/g).filter((tok) => tok.length >= 2);
+      let hits = 0;
+      for (const tok of tokens) {
+        if (objTokens.has(tok)) hits += 1;
+      }
+      const relevance = objTokens.size > 0 ? hits / Math.min(6, objTokens.size) : 0;
+      const contextCost = Math.min(0.4, estimateToolSchemaTokens(t) / 1000);
+      const utility = relevance + (hits > 0 ? 0.2 : 0) - contextCost;
+      return { tool: t, utility, hits };
+    })
+    .filter((entry) => entry.utility >= 0 || mcpTools.length <= 6)
+    .sort((a, b) => b.utility - a.utility || a.tool.name.localeCompare(b.tool.name))
+    .slice(0, 8)
+    .map((entry) => entry.tool);
+
+  const selected = [...builtInSelected, ...scoredMcp];
 
   const selectedSet = new Set(selected.map((t) => t.name));
   const omitted = tools.filter((t) => !selectedSet.has(t.name));

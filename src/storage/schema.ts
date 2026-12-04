@@ -291,4 +291,140 @@ export const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    version: 7,
+    name: "autonomous_objectives_and_scheduling",
+    sql: `
+      CREATE TABLE IF NOT EXISTS objectives (
+        id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL DEFAULT 'user',
+        tenant_scope TEXT NOT NULL DEFAULT 'personal',
+        workspace_scope TEXT NOT NULL DEFAULT '',
+        goal TEXT NOT NULL,
+        requirements_json TEXT NOT NULL DEFAULT '[]',
+        success_conditions_json TEXT NOT NULL DEFAULT '[]',
+        state TEXT NOT NULL,
+        generation INTEGER NOT NULL DEFAULT 1,
+        priority INTEGER NOT NULL DEFAULT 50,
+        authorized_resources_json TEXT NOT NULL DEFAULT '[]',
+        allowed_actions_json TEXT NOT NULL DEFAULT '[]',
+        requires_approval INTEGER NOT NULL DEFAULT 0,
+        trigger_config_json TEXT NOT NULL,
+        time_zone TEXT NOT NULL DEFAULT 'UTC',
+        missed_run_policy TEXT NOT NULL DEFAULT 'execute_once',
+        deadline_at TEXT,
+        next_run_at TEXT,
+        budget_json TEXT NOT NULL,
+        standing_auth_json TEXT,
+        checkpoint_ref TEXT,
+        memory_refs_json TEXT NOT NULL DEFAULT '[]',
+        retention_days INTEGER NOT NULL DEFAULT 90,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS objectives_state_next_idx ON objectives(state, next_run_at);
+
+      CREATE TABLE IF NOT EXISTS objective_occurrences (
+        id TEXT PRIMARY KEY,
+        objective_id TEXT NOT NULL REFERENCES objectives(id) ON DELETE CASCADE,
+        generation INTEGER NOT NULL,
+        scheduled_for TEXT NOT NULL,
+        state TEXT NOT NULL,
+        worker_id TEXT,
+        lease_epoch INTEGER NOT NULL DEFAULT 0,
+        lease_expires_at TEXT,
+        heartbeat_at TEXT,
+        idempotency_key TEXT UNIQUE,
+        task_id TEXT,
+        checkpoint_id TEXT,
+        effect_uncertain INTEGER NOT NULL DEFAULT 0,
+        tokens_used INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        error TEXT,
+        started_at TEXT,
+        completed_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS obj_occ_obj_idx ON objective_occurrences(objective_id, state);
+
+      CREATE TABLE IF NOT EXISTS notifications (
+        id TEXT PRIMARY KEY,
+        category TEXT NOT NULL,
+        objective_id TEXT,
+        dedup_key TEXT UNIQUE,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        urgency TEXT NOT NULL DEFAULT 'normal',
+        delivered INTEGER NOT NULL DEFAULT 0,
+        acknowledged INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS notifications_ack_idx ON notifications(acknowledged, created_at);
+    `,
+  },
+  {
+    version: 8,
+    name: "mcp_ecosystem",
+    sql: `
+      CREATE TABLE IF NOT EXISTS mcp_servers (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        display_name TEXT NOT NULL,
+        transport_type TEXT NOT NULL
+          CHECK (transport_type IN ('streamable_http','modern_stateless_http','legacy_sse','stdio')),
+        endpoint_or_command TEXT NOT NULL,
+        args_json TEXT NOT NULL DEFAULT '[]',
+        protocol_version TEXT NOT NULL DEFAULT '2025-11-25',
+        auth_mode TEXT NOT NULL DEFAULT 'none'
+          CHECK (auth_mode IN ('none','api_key','bearer','oauth')),
+        credential_ref TEXT,
+        tenant_scope TEXT NOT NULL DEFAULT 'personal',
+        workspace_scope TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        trust_level TEXT NOT NULL DEFAULT 'sandboxed'
+          CHECK (trust_level IN ('trusted','verified','sandboxed','quarantined','blocked')),
+        allowed_capabilities_json TEXT NOT NULL DEFAULT '["tools"]',
+        allowed_tools_json TEXT,
+        approved_scopes_json TEXT NOT NULL DEFAULT '[]',
+        config_version INTEGER NOT NULL DEFAULT 1,
+        catalog_hash TEXT,
+        last_verified_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS mcp_discovery_cache (
+        cache_key TEXT PRIMARY KEY,
+        server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+        tools_json TEXT NOT NULL DEFAULT '[]',
+        resources_json TEXT NOT NULL DEFAULT '[]',
+        resource_templates_json TEXT NOT NULL DEFAULT '[]',
+        prompts_json TEXT NOT NULL DEFAULT '[]',
+        expires_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS mcp_audit_trust (
+        id TEXT PRIMARY KEY,
+        server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+        from_trust TEXT NOT NULL,
+        to_trust TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS mcp_reliability (
+        tool_key TEXT PRIMARY KEY,
+        server_id TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        successes INTEGER NOT NULL DEFAULT 0,
+        total_duration_ms INTEGER NOT NULL DEFAULT 0,
+        last_schema_hash TEXT,
+        last_error TEXT,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
 ];

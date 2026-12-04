@@ -158,7 +158,9 @@ export class ToolRegistry {
     return this.list({ ...(options.filter ?? {}), availableOnly }).map((tool) => ({
       name: tool.name,
       description: tool.description,
-      parameters: z.toJSONSchema(tool.inputSchema, { io: "input" }) as Record<string, unknown>,
+      parameters:
+        tool.jsonInputSchema ??
+        (z.toJSONSchema(tool.inputSchema, { io: "input" }) as Record<string, unknown>),
     }));
   }
 }

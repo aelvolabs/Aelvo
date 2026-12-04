@@ -1,4 +1,5 @@
 import { newId } from "../../shared/ids.js";
+import type { RequestOrigin } from "../../shared/contracts/index.js";
 import { AelvoError } from "../../shared/errors/index.js";
 import type { ToolExecutor } from "../../tools/executor/executor.js";
 import type { ToolRegistry } from "../../tools/registry/registry.js";
@@ -29,6 +30,7 @@ import { OutcomeVerifier, type VerificationEvidence } from "./verification.js";
 export interface AgentPlanExecutionOptions {
   readonly runId: string;
   readonly sessionId: string;
+  readonly origin?: RequestOrigin;
   readonly signal?: AbortSignal;
   readonly schedulingPolicy?: "fifo" | "critical_path";
   readonly maxConcurrent?: number;
@@ -67,6 +69,7 @@ function resolveBindingValue(sourceOutput: unknown, sourceField: string | undefi
  */
 export class AgentExecutionController {
   private readonly verifier = new OutcomeVerifier();
+  private gateway: ProviderGateway | undefined;
 
   constructor(
     private readonly deps: {
@@ -77,7 +80,17 @@ export class AgentExecutionController {
       readonly events?: EventBus;
       readonly memoryEngine?: MemoryEngine;
     },
-  ) {}
+  ) {
+    this.gateway = deps.gateway;
+  }
+
+  setGateway(gateway: ProviderGateway): void {
+    this.gateway = gateway;
+  }
+
+  getGateway(): ProviderGateway | undefined {
+    return this.gateway;
+  }
 
   async executePlan(
     plan: ExecutablePlan,
@@ -88,6 +101,13 @@ export class AgentExecutionController {
       tools: this.deps.registry.descriptors(),
       budgets: plan.budgets,
     });
+    const learnedProcedures = this.deps.memoryEngine?.learning.queryProcedures(
+      objective.recommendedMode,
+      { limit: 3 },
+    );
+    const preferredTools = new Set<string>(
+      learnedProcedures?.[0]?.procedure.tools ?? [],
+    );
 
     const validation = validateExecutablePlan(plan, this.deps.registry);
     if (!validation.valid) {
@@ -128,16 +148,26 @@ export class AgentExecutionController {
 
           let output: unknown;
           if (node.nodeType === "tool_call") {
+            const call = { id: newId("call"), name: node.toolName, arguments: rawInput };
+            this.deps.events?.publish({ type: "tool.started", runId: options.runId, tool: node.toolName, callId: call.id });
             const execRecord = await this.deps.executor.execute(
-              { id: newId("call"), name: node.toolName, arguments: rawInput },
+              call,
               {
                 runId: options.runId,
                 sessionId: options.sessionId,
                 signal: options.signal ?? new AbortController().signal,
-                userInitiated: true,
-                origin: "text",
+                userInitiated: (options.origin ?? "text") === "text",
+                origin: options.origin ?? "text",
               },
             );
+            this.deps.events?.publish({
+              type: "tool.finished",
+              runId: options.runId,
+              tool: node.toolName,
+              callId: call.id,
+              status: execRecord.status,
+              durationMs: execRecord.durationMs,
+            });
             if (execRecord.status === "approval_required") {
               throw new AelvoError("APPROVAL_REQUIRED", `Approval required for ${node.toolName}`);
             }
@@ -150,10 +180,14 @@ export class AgentExecutionController {
             output = execRecord.outcome?.data ?? execRecord.outcome?.summary ?? "ok";
           } else if (
             (node.nodeType === "decision" || node.nodeType === "synthesis") &&
-            this.deps.gateway !== undefined
+            this.gateway !== undefined
           ) {
-            const res = await this.deps.gateway.generate({
-              system: "Execute the reasoning step concisely and accurately.",
+            const procHint =
+              preferredTools.size > 0
+                ? `\nVerified effective tools from prior experience: ${Array.from(preferredTools).join(", ")}.`
+                : "";
+            const res = await this.gateway.generate({
+              system: `Execute the reasoning step concisely and accurately.${procHint}`,
               messages: [{ role: "user", parts: [{ kind: "text", text: node.description }] }],
               tools: [],
               ...(options.signal === undefined ? {} : { signal: options.signal }),

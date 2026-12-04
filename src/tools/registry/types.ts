@@ -42,6 +42,7 @@ export interface ToolDefinition<Input, Output = unknown> {
   destructive: boolean;
   idempotent: boolean;
   inputSchema: z.ZodType<Input>;
+  jsonInputSchema?: Record<string, unknown>;
   outputSchema?: z.ZodType<Output>;
   supportedStrategies?: readonly ExecutionStrategy[];
   riskHint?: RiskLevel;
@@ -76,6 +77,7 @@ export interface AnyTool {
   destructive: boolean;
   idempotent: boolean;
   inputSchema: z.ZodType;
+  jsonInputSchema?: Record<string, unknown>;
   outputSchema?: z.ZodType;
   supportedStrategies: readonly ExecutionStrategy[];
   riskHint?: RiskLevel;
@@ -134,6 +136,7 @@ export function defineTool<Input, Output = unknown>(definition: ToolDefinition<I
     paths: (input) => definition.paths(input as Input),
     summary: (input) => definition.summary(input as Input),
     execute: (input, context) => definition.execute(input as Input, context),
+    ...(definition.jsonInputSchema === undefined ? {} : { jsonInputSchema: definition.jsonInputSchema }),
     ...(definition.outputSchema === undefined ? {} : { outputSchema: definition.outputSchema }),
     ...(definition.riskHint === undefined ? {} : { riskHint: definition.riskHint }),
     ...(definition.maxConcurrent === undefined ? {} : { maxConcurrent: definition.maxConcurrent }),

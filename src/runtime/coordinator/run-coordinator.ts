@@ -28,6 +28,8 @@ import { ToolGraphExecutor } from "../execution/tool-graph.js";
 import { parseModelOutput } from "../../intelligence/parsing/model-output.js";
 import { ToolResultContextStore } from "../../intelligence/context/tool-result-store.js";
 import { selectToolsForTask } from "../../intelligence/context/tool-selector.js";
+import { synthesizePlanWithModel } from "../agent/plan-compiler.js";
+import { understandObjective } from "../agent/objective.js";
 import type { AgentExecutionController } from "../agent/agent-executor.js";
 
 export interface CoordinatorDeps {
@@ -232,6 +234,53 @@ export class RunCoordinator {
 
     try {
       const built = this.deps.context.build(sessionId, { query: request.input });
+
+      // Route genuinely multi-step structured objectives through M05 AgentExecutionController
+      // when wired, preserving lightweight advance() for ordinary conversations.
+      if (this.deps.agent !== undefined && this.deps.gateway.name !== "unconfigured") {
+        const objective = understandObjective(request.input, {
+          tools: this.deps.registry.descriptors(),
+        });
+        if (
+          objective.recommendedMode === "structured_graph" ||
+          objective.recommendedMode === "adaptive_replan"
+        ) {
+          const synthesized = await synthesizePlanWithModel({
+            planId: newId("plan"),
+            goal: request.input,
+            gateway: this.deps.gateway,
+            registry: this.deps.registry,
+            budgets: objective.budgets,
+          });
+          if (synthesized.validation.valid) {
+            const agentResult = await this.deps.agent.executePlan(synthesized.plan, {
+              runId,
+              sessionId,
+              origin,
+              signal: controller.signal,
+            });
+            const lastEv = agentResult.evidence[agentResult.evidence.length - 1];
+            const summary =
+              lastEv?.observedCondition ??
+              `Completed ${agentResult.graphResult.completed.length} step(s) (graph v${agentResult.graphVersion})`;
+            if (agentResult.graphResult.status === "completed") {
+              memory.appendMessage(sessionId, "assistant", summary);
+              runs.setStatus(runId, "completed", summary);
+              this.emit(runId, { type: "run.completed", runId, output: summary });
+              return { runId, sessionId, status: "completed", output: summary };
+            }
+            const errMsg = `Agent plan ended with status ${agentResult.graphResult.status}`;
+            runs.setStatus(runId, "failed", errMsg);
+            this.emit(runId, {
+              type: "run.failed",
+              runId,
+              error: { code: "EXECUTION_FAILED", message: errMsg },
+            });
+            return { runId, sessionId, status: "failed", output: summary };
+          }
+        }
+      }
+
       this.pending.set(runId, {
         runId,
         sessionId,

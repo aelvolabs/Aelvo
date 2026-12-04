@@ -73,9 +73,10 @@ export interface DnsResolver {
 
 export interface TransportRequest {
   url: ValidatedUrl;
-  method: NetworkMethod;
+  method: NetworkMethod | "POST" | "DELETE";
   pinnedAddress: ResolvedAddress;
   headers: Record<string, string>;
+  body?: string | Buffer;
   connectTimeoutMs: number;
   timeoutMs: number;
   maxHeaderBytes: number;

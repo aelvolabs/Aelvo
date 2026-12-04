@@ -32,6 +32,10 @@ import {
   type SearchProvider,
 } from "./tools/network/index.js";
 import { ToolExecutor } from "./tools/executor/executor.js";
+import { NotificationService } from "./autonomy/notifications.js";
+import { ObjectiveManager } from "./autonomy/objectives.js";
+import { AutonomousSchedulerRuntime } from "./autonomy/scheduler-runtime.js";
+import { EventTriggerEngine, ProactiveAdvisor } from "./autonomy/triggers.js";
 import { MemoryEngine } from "./memory/memory-engine.js";
 import { MemoryService } from "./memory/service.js";
 import { TaskService } from "./tasks/service.js";
@@ -116,6 +120,11 @@ export class AelvoApplication {
   readonly agent: AgentExecutionController;
   readonly metrics: RuntimeMetrics;
   readonly health: HealthMonitor;
+  readonly objectives: ObjectiveManager;
+  readonly triggers: EventTriggerEngine;
+  readonly notifications: NotificationService;
+  readonly proactive: ProactiveAdvisor;
+  readonly autonomy: AutonomousSchedulerRuntime;
 
   get providerCredentialSource(): ProviderCredentialSource {
     return this._providerCredentialSource;
@@ -235,11 +244,21 @@ export class AelvoApplication {
 
     this.memory = new MemoryService(this.db);
     this.memoryEngine = new MemoryEngine(this.db, this.memory);
-    this.tasks = new TaskService(this.db);
+    this.events = new EventBus();
+    this.tasks = new TaskService(this.db, this.events);
     this.scheduler = new Scheduler(this.db, this.tasks, { policy: this.policy, audit: this.audit });
     this.runs = new RunStore(this.db);
-    this.events = new EventBus();
     this.verifier = new RunVerifier();
+    this.checkpoints = new CheckpointStore(this.db);
+    this.recovery = new RecoveryManager({ checkpoints: this.checkpoints, logger: this.logger });
+    this.agent = new AgentExecutionController({
+      registry: this.registry,
+      executor: this.executor,
+      gateway: this._gateway,
+      checkpoints: this.checkpoints,
+      events: this.events,
+      memoryEngine: this.memoryEngine,
+    });
     this.context = new ContextBuilder({
       memory: this.memory,
       memoryEngine: this.memoryEngine,
@@ -260,6 +279,7 @@ export class AelvoApplication {
       verifier: this.verifier,
       logger: this.logger,
       maxSteps: this.config.runtime.maxRunSteps,
+      agent: this.agent,
     });
     this.live = new LiveSessionManager({
       model: this.config.liveModel ?? this.config.model ?? "",
@@ -285,23 +305,24 @@ export class AelvoApplication {
       policy: this.policy,
       approvals: this.approvals,
       audit: this.audit,
-      cancelAllRuns: () => this.coordinator.cancelAll("Emergency stop activated"),
+      cancelAllRuns: () => {
+        this.autonomy.setEnabled(false);
+        return this.coordinator.cancelAll("Emergency stop activated");
+      },
       invalidateLiveSessions: (reason) => this.live.invalidateAll(reason),
       invalidateToolCache: () => this.executor.invalidateCache() + this.networkClient.invalidateCache(),
       abortNativeProcesses: () => this.sandbox.abortAll(),
       abortNetworkRequests: () => this.networkClient.abortAll("Emergency stop activated"),
       publishEvent: (event) => this.events.publish(event),
     });
-    this.mcp = new McpManager({ registry: this.registry, logger: this.logger });
-    this.checkpoints = new CheckpointStore(this.db);
-    this.recovery = new RecoveryManager({ checkpoints: this.checkpoints, logger: this.logger });
-    this.agent = new AgentExecutionController({
+    this.mcp = new McpManager({
       registry: this.registry,
-      executor: this.executor,
-      gateway: this._gateway,
-      checkpoints: this.checkpoints,
+      logger: this.logger,
+      db: this.db,
+      httpClient: this.networkClient,
+      credentials: this.credentials,
+      policy: this.policy,
       events: this.events,
-      memoryEngine: this.memoryEngine,
     });
     this.taskRunner = new TaskRunner({
       tasks: this.tasks,
@@ -310,6 +331,24 @@ export class AelvoApplication {
       recovery: this.recovery,
       policy: this.policy,
       audit: this.audit,
+    });
+    this.objectives = new ObjectiveManager(this.db);
+    this.triggers = new EventTriggerEngine();
+    this.notifications = new NotificationService(this.db, this.events);
+    this.proactive = new ProactiveAdvisor();
+    this.autonomy = new AutonomousSchedulerRuntime({
+      objectives: this.objectives,
+      triggers: this.triggers,
+      notifications: this.notifications,
+      scheduler: this.scheduler,
+      taskRunner: this.taskRunner,
+      coordinator: this.coordinator,
+      agent: this.agent,
+      registry: this.registry,
+      policy: this.policy,
+      events: this.events,
+      logger: this.logger,
+      memoryEngine: this.memoryEngine,
     });
     this.health = new HealthMonitor();
     this.health.register("storage", () => {
@@ -360,6 +399,7 @@ export class AelvoApplication {
         credentialStatus.source === "unauthenticated_local" ? "none" : credentialStatus.source;
       this._gateway = gateway;
       this.coordinator.setGateway(this._gateway);
+      this.agent.setGateway(this._gateway);
       return;
     }
 
@@ -372,6 +412,7 @@ export class AelvoApplication {
       } else {
         this._gateway = this.createGoogleGateway(resolved.apiKey, this.config.model);
         this.coordinator.setGateway(this._gateway);
+        this.agent.setGateway(this._gateway);
       }
       return;
     }
@@ -381,6 +422,7 @@ export class AelvoApplication {
     }
     this._gateway = new UnconfiguredGateway();
     this.coordinator.setGateway(this._gateway);
+    this.agent.setGateway(this._gateway);
   }
 
   static async create(options: CreateApplicationOptions): Promise<AelvoApplication> {
@@ -454,8 +496,14 @@ export class AelvoApplication {
       providerCredentialSource,
     });
     const recovery = app.tasks.recover();
-    if (recovery.interrupted > 0 || recovery.needingReconciliation > 0) {
-      logger.warn(recovery, "Recovered interrupted task state from a previous process");
+    const objRecovery = app.objectives.recoverInterruptedOccurrences();
+    if (
+      recovery.interrupted > 0 ||
+      recovery.needingReconciliation > 0 ||
+      objRecovery.blockedUncertain > 0 ||
+      objRecovery.requeuedSafe > 0
+    ) {
+      logger.warn({ ...recovery, ...objRecovery }, "Recovered interrupted task/objective state from a previous process");
     }
     return app;
   }
@@ -521,9 +569,18 @@ export class AelvoApplication {
         pending: this.tasks.list({ limit: 200 }).filter((task) => task.status !== "completed" && task.status !== "cancelled").length,
         recent: this.tasks.list({ limit: 10 }),
       },
+      schedules: this.scheduler.list(),
+      objectives: this.objectives.listObjectives({ limit: 25 }),
+      notifications: this.notifications.listUnread(20),
+      autonomyRuntime: {
+        enabled: this.autonomy.isEnabled(),
+        resources: this.autonomy.observeResources(),
+        suggestions: this.proactive.suggest(this.objectives),
+      },
       memory: this.memory.counts(),
       approvals: this.approvals.list(),
       mcp: this.mcp.status(),
+      mcpServers: this.mcp.serverRegistry?.listServers() ?? [],
       sandbox: this.sandbox.status(),
       network: {
         allowNetwork: this.policy.isNetworkEnabled(),
@@ -553,6 +610,7 @@ export class AelvoApplication {
   }
 
   close(): void {
+    this.autonomy.stop();
     this.live.close();
     void this.intelligence.close();
     void this.mcp.disconnectAll();

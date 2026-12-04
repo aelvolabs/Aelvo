@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { Db, SqlValue } from "../storage/db.js";
 import { newId, nowIso } from "../shared/ids.js";
+import type { EventBus } from "../runtime/events/bus.js";
 import { AelvoError } from "../shared/errors/index.js";
 
 export const TaskStatusSchema = z.enum([
@@ -114,9 +115,20 @@ export interface TaskStep {
  */
 export class TaskService {
   private readonly db: Db;
+  private eventBus: EventBus | undefined;
 
-  constructor(db: Db) {
+  constructor(db: Db, eventBus?: EventBus) {
     this.db = db;
+    this.eventBus = eventBus;
+  }
+
+  setEventBus(eventBus: EventBus): void {
+    this.eventBus = eventBus;
+  }
+
+  private publish(task: TaskRecord): TaskRecord {
+    this.eventBus?.publish({ type: "task.updated", taskId: task.id, status: task.status });
+    return task;
   }
 
   enqueue(input: EnqueueInput): TaskRecord {
@@ -146,7 +158,7 @@ export class TaskService {
         now,
       ],
     );
-    return this.require(id);
+    return this.publish(this.require(id));
   }
 
   /** Reject missing dependencies, self-dependency and cycles before insert. */
@@ -228,7 +240,7 @@ export class TaskService {
           "UPDATE tasks SET status = 'running', locked_by = ?, attempts = attempts + 1, effect_uncertain = 1, updated_at = ? WHERE id = ?",
           [workerId, now, candidate.id],
         );
-        return this.require(candidate.id);
+        return this.publish(this.require(candidate.id));
       }
       return undefined;
     });
@@ -242,7 +254,17 @@ export class TaskService {
       "UPDATE tasks SET status = 'completed', effect_uncertain = 0, locked_by = NULL, updated_at = ? WHERE id = ?",
       [nowIso(), id],
     );
-    return this.require(id);
+    return this.publish(this.require(id));
+  }
+
+  blockForApproval(id: string, reason = "Task requires interactive approval"): TaskRecord {
+    const task = this.require(id);
+    this.assertTransition(task.status, "approval_blocked");
+    this.db.run(
+      "UPDATE tasks SET status = 'approval_blocked', last_error = ?, locked_by = NULL, effect_uncertain = 0, updated_at = ? WHERE id = ?",
+      [reason, nowIso(), id],
+    );
+    return this.publish(this.require(id));
   }
 
   fail(id: string, error: string, retryable: boolean, backoffMs = 1_000): TaskRecord {

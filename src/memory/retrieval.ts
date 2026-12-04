@@ -522,21 +522,134 @@ export class HybridMemoryEngine {
     const useMmr = options.useMmr ?? true;
     const mmrLambda = options.mmrLambda ?? 0.7;
 
-    const rows = this.db.all<CandidateRow>(
-      `SELECT
-         m.id, m.kind, m.subject, m.predicate, m.value, m.source, m.confidence,
-         m.scope, m.valid_from, m.valid_to, m.created_at, m.updated_at, m.superseded_by,
-         mm.category, mm.importance, mm.access_count, mm.last_accessed_at,
-         mm.last_verified_at, mm.privacy, mm.expires_at, mm.tenant_scope,
-         mm.workspace_scope, mm.verification_state, mm.version, mm.deleted_at
-       FROM memory_items m
-       LEFT JOIN memory_metadata mm ON mm.item_id = m.id
-       WHERE m.superseded_by IS NULL
-         AND m.valid_to IS NULL
-         AND mm.deleted_at IS NULL
-         AND (mm.expires_at IS NULL OR mm.expires_at > ?)`,
-      [nowIso],
-    );
+    // 1. Pre-compute FTS5 + Graph candidate IDs so large corpora (>500) avoid O(N) full-table JS scans.
+    const ftsScores = new Map<string, number>();
+    const ftsQuery = sanitizeFtsQuery(query);
+    if (ftsQuery) {
+      try {
+        const ftsRows = this.db.all<{ id: string; rank: number }>(
+          `SELECT m.id, bm25(memory_fts) AS rank
+           FROM memory_fts
+           JOIN memory_items m ON m.id = memory_fts.item_id
+           WHERE memory_fts MATCH ? AND m.valid_to IS NULL
+           ORDER BY rank ASC
+           LIMIT 250`,
+          [ftsQuery],
+        );
+        if (ftsRows.length > 0) {
+          const bestNeg = Math.abs(ftsRows[0]!.rank);
+          const worstNeg = Math.abs(ftsRows[ftsRows.length - 1]!.rank);
+          const span = Math.max(0.0001, bestNeg - worstNeg);
+          for (const r of ftsRows) {
+            const mag = Math.abs(r.rank);
+            const norm = ftsRows.length === 1 ? 1 : 0.4 + 0.6 * ((mag - worstNeg) / span);
+            ftsScores.set(r.id, Math.max(0, Math.min(1, norm)));
+          }
+        }
+      } catch {
+        // Fallback to token overlap below
+      }
+    }
+
+    const queryTokens = tokenize(query);
+    const graphBoostMap = new Map<string, number>();
+    if (queryTokens.size > 0) {
+      const candidateEntities = this.db.all<{
+        id: string;
+        name: string;
+        aliases_json: string;
+        scope: string;
+      }>(`SELECT id, name, aliases_json, scope FROM memory_entities`);
+
+      const matchedEntityIds: string[] = [];
+      for (const ent of candidateEntities) {
+        if (options.tenantScope && ent.scope !== options.tenantScope && ent.scope !== "personal") {
+          continue;
+        }
+        const entTokens = tokenize(ent.name);
+        const aliases = JSON.parse(ent.aliases_json) as string[];
+        for (const a of aliases) {
+          for (const t of tokenize(a)) entTokens.add(t);
+        }
+        let overlap = false;
+        for (const qt of queryTokens) {
+          if (entTokens.has(qt)) {
+            overlap = true;
+            break;
+          }
+        }
+        if (overlap) matchedEntityIds.push(ent.id);
+      }
+
+      for (const entId of matchedEntityIds.slice(0, 6)) {
+        const trav = this.traverseGraph(entId, { maxDepth: 2, maxNodes: 24 });
+        for (const memId of trav.relatedMemoryIds) {
+          graphBoostMap.set(memId, Math.max(graphBoostMap.get(memId) ?? 0, 0.85));
+        }
+      }
+    }
+
+    const totalActive =
+      this.db.get<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM memory_items WHERE superseded_by IS NULL AND valid_to IS NULL`,
+      )?.cnt ?? 0;
+
+    let rows: CandidateRow[];
+    if (totalActive > 500) {
+      const candidateIds = new Set<string>([
+        ...ftsScores.keys(),
+        ...graphBoostMap.keys(),
+      ]);
+      const recentHighImp = this.db.all<{ id: string }>(
+        `SELECT m.id
+         FROM memory_items m
+         LEFT JOIN memory_metadata mm ON mm.item_id = m.id
+         WHERE m.superseded_by IS NULL
+           AND m.valid_to IS NULL
+           AND mm.deleted_at IS NULL
+           AND (mm.expires_at IS NULL OR mm.expires_at > ?)
+         ORDER BY COALESCE(mm.importance, 0.5) DESC, m.updated_at DESC
+         LIMIT 200`,
+        [nowIso],
+      );
+      for (const r of recentHighImp) candidateIds.add(r.id);
+
+      const idList = Array.from(candidateIds).slice(0, 500);
+      if (idList.length === 0) return [];
+      const placeholders = idList.map(() => "?").join(",");
+      rows = this.db.all<CandidateRow>(
+        `SELECT
+           m.id, m.kind, m.subject, m.predicate, m.value, m.source, m.confidence,
+           m.scope, m.valid_from, m.valid_to, m.created_at, m.updated_at, m.superseded_by,
+           mm.category, mm.importance, mm.access_count, mm.last_accessed_at,
+           mm.last_verified_at, mm.privacy, mm.expires_at, mm.tenant_scope,
+           mm.workspace_scope, mm.verification_state, mm.version, mm.deleted_at
+         FROM memory_items m
+         LEFT JOIN memory_metadata mm ON mm.item_id = m.id
+         WHERE m.id IN (${placeholders})
+           AND m.superseded_by IS NULL
+           AND m.valid_to IS NULL
+           AND mm.deleted_at IS NULL
+           AND (mm.expires_at IS NULL OR mm.expires_at > ?)`,
+        [...idList, nowIso],
+      );
+    } else {
+      rows = this.db.all<CandidateRow>(
+        `SELECT
+           m.id, m.kind, m.subject, m.predicate, m.value, m.source, m.confidence,
+           m.scope, m.valid_from, m.valid_to, m.created_at, m.updated_at, m.superseded_by,
+           mm.category, mm.importance, mm.access_count, mm.last_accessed_at,
+           mm.last_verified_at, mm.privacy, mm.expires_at, mm.tenant_scope,
+           mm.workspace_scope, mm.verification_state, mm.version, mm.deleted_at
+         FROM memory_items m
+         LEFT JOIN memory_metadata mm ON mm.item_id = m.id
+         WHERE m.superseded_by IS NULL
+           AND m.valid_to IS NULL
+           AND mm.deleted_at IS NULL
+           AND (mm.expires_at IS NULL OR mm.expires_at > ?)`,
+        [nowIso],
+      );
+    }
 
     const allowedRows: Array<{ meta: MemoryMetadataRecord; item: MemoryItem }> = [];
     for (const row of rows) {
@@ -604,75 +717,10 @@ export class HybridMemoryEngine {
 
     if (allowedRows.length === 0) return [];
 
-    const ftsScores = new Map<string, number>();
-    const ftsQuery = sanitizeFtsQuery(query);
-    if (ftsQuery) {
-      try {
-        const ftsRows = this.db.all<{ id: string; rank: number }>(
-          `SELECT m.id, bm25(memory_fts) AS rank
-           FROM memory_fts
-           JOIN memory_items m ON m.id = memory_fts.item_id
-           WHERE memory_fts MATCH ? AND m.valid_to IS NULL
-           ORDER BY rank ASC
-           LIMIT 200`,
-          [ftsQuery],
-        );
-        if (ftsRows.length > 0) {
-          const bestNeg = Math.abs(ftsRows[0]!.rank);
-          const worstNeg = Math.abs(ftsRows[ftsRows.length - 1]!.rank);
-          const span = Math.max(0.0001, bestNeg - worstNeg);
-          for (const r of ftsRows) {
-            const mag = Math.abs(r.rank);
-            const norm = ftsRows.length === 1 ? 1 : 0.4 + 0.6 * ((mag - worstNeg) / span);
-            ftsScores.set(r.id, Math.max(0, Math.min(1, norm)));
-          }
-        }
-      } catch {
-        // Fallback to token overlap below
-      }
-    }
-
-    const queryTokens = tokenize(query);
-
-    const graphBoostMap = new Map<string, number>();
-    if (queryTokens.size > 0) {
-      const candidateEntities = this.db.all<{
-        id: string;
-        name: string;
-        aliases_json: string;
-        scope: string;
-      }>(`SELECT id, name, aliases_json, scope FROM memory_entities`);
-
-      const matchedEntityIds: string[] = [];
-      for (const ent of candidateEntities) {
-        if (options.tenantScope && ent.scope !== options.tenantScope && ent.scope !== "personal") {
-          continue;
-        }
-        const entTokens = tokenize(ent.name);
-        const aliases = JSON.parse(ent.aliases_json) as string[];
-        for (const a of aliases) {
-          for (const t of tokenize(a)) entTokens.add(t);
-        }
-        let overlap = false;
-        for (const qt of queryTokens) {
-          if (entTokens.has(qt)) {
-            overlap = true;
-            break;
-          }
-        }
-        if (overlap) matchedEntityIds.push(ent.id);
-      }
-
-      for (const entId of matchedEntityIds.slice(0, 6)) {
-        const trav = this.traverseGraph(entId, { maxDepth: 2, maxNodes: 24 });
-        for (const memId of trav.relatedMemoryIds) {
-          graphBoostMap.set(memId, Math.max(graphBoostMap.get(memId) ?? 0, 0.85));
-        }
-      }
-    }
-
     const semanticScores = new Map<string, number>();
     if (options.queryEmbedding && options.queryEmbeddingSpec) {
+      const allowedIds = allowedRows.map((r) => r.item.id);
+      const embPlaceholders = allowedIds.map(() => "?").join(",");
       const embRows = this.db.all<{
         item_id: string;
         model_id: string;
@@ -682,8 +730,10 @@ export class HybridMemoryEngine {
       }>(
         `SELECT item_id, model_id, dimensions, model_version, vector_json
          FROM memory_embeddings
-         WHERE model_id = ? AND model_version = ? AND dimensions = ?`,
+         WHERE item_id IN (${embPlaceholders})
+           AND model_id = ? AND model_version = ? AND dimensions = ?`,
         [
+          ...allowedIds,
           options.queryEmbeddingSpec.modelId,
           options.queryEmbeddingSpec.modelVersion,
           options.queryEmbeddingSpec.dimensions,

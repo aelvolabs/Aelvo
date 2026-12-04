@@ -331,7 +331,7 @@ export async function synthesizePlanWithModel(params: {
           properties: {
             id: { type: "string" },
             objective: { type: "string" },
-            operation: { type: "string", enum: ["tool", "reasoning", "verification"] },
+            operation: { type: "string", enum: ["memory_query", "tool_call", "verification", "decision", "synthesis"] },
             toolName: { type: "string" },
             input: { type: "object" },
             dependencies: { type: "array", items: { type: "string" } },

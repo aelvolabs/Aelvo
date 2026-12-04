@@ -324,7 +324,11 @@ export class NodePinnedTransport implements NetworkTransport {
       });
 
       req.on("error", fail);
-      req.end();
+      if (request.body !== undefined) {
+        req.end(request.body);
+      } else {
+        req.end();
+      }
     });
   }
 }

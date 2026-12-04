@@ -332,11 +332,13 @@ async function commandSchedule(app: AelvoApplication, args: ParsedArgs): Promise
     case "add": {
       const kind = args.positional[1];
       const runAt = flagString(args.flags, "at");
-      if (kind === undefined || runAt === undefined) throw new Error("usage: schedule add <kind> --at <iso> [--every <seconds>]");
+      if (kind === undefined || runAt === undefined) throw new Error("usage: schedule add <kind> --at <iso> [--every <seconds>] [--input <text>]");
       const every = flagString(args.flags, "every");
+      const input = flagString(args.flags, "input");
       const schedule = app.scheduler.add({
         taskKind: kind,
         runAt,
+        ...(input === undefined ? {} : { payload: { input } }),
         ...(every === undefined ? {} : { everySeconds: Number(every) }),
       });
       print(schedule, asJson);
@@ -496,16 +498,72 @@ async function main(argv: string[]): Promise<number> {
       case "mcp": {
         const [subcommand] = args.positional;
         if (subcommand === "status") {
-          print(app.mcp.status(), asJson);
+          print(
+            {
+              connected: app.mcp.status(),
+              registered: app.mcp.serverRegistry?.listServers() ?? [],
+            },
+            asJson,
+          );
           return EXIT_OK;
         }
         if (subcommand === "connect") {
           const servers = app.mcp.loadConfig(app.config.dataDir);
           const statuses = await app.mcp.connectAll(servers);
+          for (const rec of app.mcp.serverRegistry?.listServers({ enabledOnly: true }) ?? []) {
+            if (!statuses.some((s) => s.name === rec.name)) {
+              statuses.push(await app.mcp.connectServerRecord(rec));
+            }
+          }
           print(statuses, asJson);
           return statuses.every((status) => status.connected) ? EXIT_OK : EXIT_ERROR;
         }
-        process.stderr.write("usage: aelvo mcp status|connect\n");
+        if (subcommand === "register") {
+          const name = args.positional[1];
+          const endpoint = args.positional[2];
+          if (!name || !endpoint) {
+            throw new Error("usage: aelvo mcp register <name> <endpoint_or_cmd> [--transport streamable_http|modern_stateless_http|legacy_sse|stdio]");
+          }
+          const transport = (flagString(args.flags, "transport") ?? "streamable_http") as
+            | "streamable_http"
+            | "modern_stateless_http"
+            | "legacy_sse"
+            | "stdio";
+          const rec = app.mcp.serverRegistry!.registerServer({
+            name,
+            transportType: transport,
+            endpointOrCommand: endpoint,
+          });
+          print(rec, asJson);
+          return EXIT_OK;
+        }
+        if (subcommand === "enable" || subcommand === "disable") {
+          const name = args.positional[1];
+          if (!name) throw new Error(`usage: aelvo mcp ${subcommand} <name>`);
+          print(app.mcp.serverRegistry!.setEnabled(name, subcommand === "enable"), asJson);
+          return EXIT_OK;
+        }
+        if (subcommand === "trust") {
+          const name = args.positional[1];
+          const level = args.positional[2] as
+            | "trusted"
+            | "verified"
+            | "sandboxed"
+            | "quarantined"
+            | "blocked"
+            | undefined;
+          if (!name || !level) throw new Error("usage: aelvo mcp trust <name> <trusted|verified|sandboxed|quarantined|blocked>");
+          print(app.mcp.serverRegistry!.changeTrust(name, level, "cli_trust_change", "cli"), asJson);
+          return EXIT_OK;
+        }
+        if (subcommand === "remove") {
+          const name = args.positional[1];
+          if (!name) throw new Error("usage: aelvo mcp remove <name>");
+          await app.mcp.disconnect(name);
+          print({ removed: app.mcp.serverRegistry!.removeServer(name) }, asJson);
+          return EXIT_OK;
+        }
+        process.stderr.write("usage: aelvo mcp status|connect|register|enable|disable|trust|remove\n");
         return EXIT_USAGE;
       }
       case "config":
@@ -578,6 +636,67 @@ async function main(argv: string[]): Promise<number> {
         const tasks = args.flags.materialize === true ? materializePlan(plan, app.tasks) : [];
         print({ plan, tasks }, true);
         return EXIT_OK;
+      }
+      case "autonomy": {
+        const asJson = args.flags.json === true;
+        const sub = args.positional[0] ?? "list";
+        switch (sub) {
+          case "list":
+            print(app.objectives.listObjectives({ limit: 50 }), asJson);
+            return EXIT_OK;
+          case "create": {
+            const goal = args.positional.slice(1).join(" ").trim();
+            if (!goal) throw new Error("usage: aelvo autonomy create <goal> [--at <iso>]");
+            const runAt = flagString(args.flags, "at") ?? new Date().toISOString();
+            const obj = app.objectives.createObjective({
+              goal,
+              trigger: { kind: "one_time", runAt },
+            });
+            print(obj, asJson);
+            return EXIT_OK;
+          }
+          case "pause": {
+            const id = args.positional[1];
+            if (!id) throw new Error("usage: aelvo autonomy pause <id>");
+            print(app.objectives.pauseObjective(id), asJson);
+            return EXIT_OK;
+          }
+          case "resume": {
+            const id = args.positional[1];
+            if (!id) throw new Error("usage: aelvo autonomy resume <id>");
+            print(app.objectives.resumeObjective(id), asJson);
+            return EXIT_OK;
+          }
+          case "cancel": {
+            const id = args.positional[1];
+            if (!id) throw new Error("usage: aelvo autonomy cancel <id>");
+            print(app.objectives.cancelObjective(id), asJson);
+            return EXIT_OK;
+          }
+          case "revoke": {
+            const id = args.positional[1];
+            if (!id) throw new Error("usage: aelvo autonomy revoke <id>");
+            print(app.objectives.revokeStandingAuthorization(id), asJson);
+            return EXIT_OK;
+          }
+          case "tick":
+            print(await app.autonomy.tick(), asJson);
+            return EXIT_OK;
+          case "enable":
+            app.autonomy.setEnabled(true);
+            print({ enabled: true }, asJson);
+            return EXIT_OK;
+          case "disable":
+            app.autonomy.setEnabled(false);
+            print({ enabled: false }, asJson);
+            return EXIT_OK;
+          case "notifications":
+            print(app.notifications.listUnread(50), asJson);
+            return EXIT_OK;
+          default:
+            process.stderr.write("usage: aelvo autonomy list|create|pause|resume|cancel|revoke|tick|enable|disable|notifications\n");
+            return EXIT_USAGE;
+        }
       }
       default:
         process.stderr.write(`Unknown command: ${command}\n\n${HELP}`);
