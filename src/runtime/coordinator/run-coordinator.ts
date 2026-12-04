@@ -12,6 +12,7 @@ import type { ProviderFunctionCall, ProviderGateway, ProviderMessage } from "../
 import type { ToolCall } from "../../shared/contracts/index.js";
 import type { ToolContext } from "../../tools/registry/types.js";
 import type { ContextBuilder } from "../../intelligence/context/context-builder.js";
+import type { MemoryEngine } from "../../memory/memory-engine.js";
 import type { MemoryService } from "../../memory/service.js";
 import type { ToolExecutor } from "../../tools/executor/executor.js";
 import type { ToolRegistry } from "../../tools/registry/registry.js";
@@ -25,12 +26,16 @@ import type { TaskService } from "../../tasks/service.js";
 import { materializePlan, planFromRequest } from "../../planning/planner.js";
 import { ToolGraphExecutor } from "../execution/tool-graph.js";
 import { parseModelOutput } from "../../intelligence/parsing/model-output.js";
+import { ToolResultContextStore } from "../../intelligence/context/tool-result-store.js";
+import { selectToolsForTask } from "../../intelligence/context/tool-selector.js";
+import type { AgentExecutionController } from "../agent/agent-executor.js";
 
 export interface CoordinatorDeps {
   gateway: ProviderGateway;
   registry: ToolRegistry;
   executor: ToolExecutor;
   memory: MemoryService;
+  memoryEngine?: MemoryEngine;
   context: ContextBuilder;
   approvals: ApprovalService;
   policy?: PolicyService;
@@ -40,6 +45,7 @@ export interface CoordinatorDeps {
   verifier: RunVerifier;
   logger: Logger;
   maxSteps: number;
+  agent?: AgentExecutionController;
 }
 
 export interface RunResult {
@@ -60,6 +66,7 @@ interface PendingState {
   sessionId: string;
   origin: RequestOrigin;
   taskId?: string;
+  objective?: string;
   signal: AbortSignal;
   messages: ProviderMessage[];
   calls: ProviderFunctionCall[];
@@ -90,6 +97,7 @@ export class RunCoordinator {
   private readonly pending = new Map<string, PendingState>();
   private readonly waiting = new Map<string, WaitingEntry>();
   private readonly toolGraph: ToolGraphExecutor;
+  readonly toolResults = new ToolResultContextStore();
   private graphBatches = 0;
   private graphToolCalls = 0;
 
@@ -191,6 +199,11 @@ export class RunCoordinator {
     const sessionId = request.sessionId ?? memory.createSession().id;
     const session = memory.ensureSession(sessionId);
     memory.appendMessage(session.id, "user", request.input);
+    if (this.deps.memoryEngine !== undefined) {
+      for (const candidate of this.deps.memoryEngine.formation.extractFromUserText(request.input, session.id)) {
+        this.deps.memoryEngine.rememberEnhanced(candidate);
+      }
+    }
 
     const runId = newId("run");
     runs.create(runId, sessionId, request.input);
@@ -218,11 +231,12 @@ export class RunCoordinator {
     }
 
     try {
-      const built = this.deps.context.build(sessionId);
+      const built = this.deps.context.build(sessionId, { query: request.input });
       this.pending.set(runId, {
         runId,
         sessionId,
         origin,
+        objective: request.input,
         ...(source.taskId === undefined ? {} : { taskId: source.taskId }),
         signal: controller.signal,
         messages: built.messages,
@@ -409,10 +423,7 @@ export class RunCoordinator {
                   kind: "function_response",
                   id: record.call.id,
                   name: record.call.name,
-                  response:
-                    record.status === "succeeded"
-                      ? { ok: true, summary: record.outcome?.summary ?? "", data: record.outcome?.data ?? null }
-                      : { ok: false, error: record.error ?? { code: "EXECUTION_FAILED", message: "Tool failed" } },
+                  response: this.formatToolResponseForModel(record),
                 },
               ],
             });
@@ -487,10 +498,7 @@ export class RunCoordinator {
               kind: "function_response",
               id: call.id,
               name: call.name,
-              response:
-                record.status === "succeeded"
-                  ? { ok: true, summary: record.outcome?.summary ?? "", data: record.outcome?.data ?? null }
-                  : { ok: false, error: record.error ?? { code: "EXECUTION_FAILED", message: "Tool failed" } },
+              response: this.formatToolResponseForModel(record),
             },
           ],
         });
@@ -504,8 +512,30 @@ export class RunCoordinator {
     throw new AelvoError("EXECUTION_FAILED", `Run exceeded ${this.deps.maxSteps} model steps without completing`);
   }
 
+  private formatToolResponseForModel(record: ToolExecutionRecord): Record<string, unknown> {
+    if (record.status !== "succeeded") {
+      return { ok: false, error: record.error ?? { code: "EXECUTION_FAILED", message: "Tool failed" } };
+    }
+    const formatted = this.toolResults.record({
+      toolName: record.call.name,
+      data: record.outcome?.data ?? null,
+      ...(record.outcome?.summary === undefined ? {} : { summary: record.outcome.summary }),
+    });
+    return {
+      ok: true,
+      summary: record.outcome?.summary ?? "",
+      data: formatted.truncated ? formatted.text : (record.outcome?.data ?? null),
+      ...(formatted.truncated ? { handle: formatted.handle, truncated: true } : {}),
+    };
+  }
+
   private async collectModelTurn(state: PendingState, system: string) {
-    const tools = this.deps.registry.descriptors();
+    const allTools = this.deps.registry.descriptors();
+    const tools = [...selectToolsForTask({
+      tools: allTools,
+      profile: "conversation",
+      objective: state.objective ?? "",
+    }).selected];
     const request = {
       system,
       messages: state.messages,

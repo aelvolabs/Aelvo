@@ -12,6 +12,7 @@ import {
   type NodeDefinition,
 } from "../execution/graph.js";
 import { SubBudgetAllocator } from "../execution/sub-budget.js";
+import type { MemoryEngine } from "../../memory/memory-engine.js";
 import type { CheckpointStore } from "../recovery/checkpoints.js";
 import {
   compilePlanToGraph,
@@ -74,6 +75,7 @@ export class AgentExecutionController {
       readonly gateway?: ProviderGateway;
       readonly checkpoints?: CheckpointStore;
       readonly events?: EventBus;
+      readonly memoryEngine?: MemoryEngine;
     },
   ) {}
 
@@ -81,6 +83,7 @@ export class AgentExecutionController {
     plan: ExecutablePlan,
     options: AgentPlanExecutionOptions,
   ): Promise<AgentPlanExecutionResult> {
+    const startedAtMs = Date.now();
     const objective = understandObjective(plan.goal, {
       tools: this.deps.registry.descriptors(),
       budgets: plan.budgets,
@@ -213,6 +216,38 @@ export class AgentExecutionController {
         },
       );
       checkpointId = ckpt.id;
+    }
+
+    if (this.deps.memoryEngine !== undefined) {
+      const completedAll = graphResult.status === "completed" && graphResult.failed.length === 0;
+      const verifiedAll =
+        completedAll && evidence.every((e) => e.status === "verified");
+      const lastRecovery = recovery.attempts[recovery.attempts.length - 1];
+      const budgetSnap = subBudget.snapshot();
+      const totalConsumedTokens = Object.values(budgetSnap).reduce(
+        (sum, tier) => sum + tier.consumed,
+        0,
+      );
+      const exp = this.deps.memoryEngine.learning.recordExperience({
+        objectiveCategory: objective.recommendedMode,
+        environmentSummary: `goal=${plan.goal.slice(0, 120)}; nodes=${plan.nodes.length}; status=${graphResult.status}`,
+        planStructure: plan.nodes.map((n) => `${n.id}:${n.toolName}`),
+        tools: Array.from(new Set(plan.nodes.map((n) => n.toolName).filter((t): t is string => Boolean(t)))),
+        verificationOutcome: verifiedAll ? "verified" : graphResult.completed.length > 0 ? "partial" : "failed",
+        ...(lastRecovery === undefined
+          ? {}
+          : {
+              failureCategory: lastRecovery.category,
+              recoveryAction: lastRecovery.action,
+              recoverySucceeded: completedAll,
+            }),
+        completed: completedAll,
+        durationMs: Math.max(0, Date.now() - startedAtMs),
+        tokensUsed: totalConsumedTokens,
+        costUsd: 0,
+        ...(checkpointId === undefined ? {} : { evidenceRef: checkpointId }),
+      });
+      this.deps.memoryEngine.learning.extractProcedure(exp);
     }
 
     return {

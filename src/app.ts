@@ -32,6 +32,7 @@ import {
   type SearchProvider,
 } from "./tools/network/index.js";
 import { ToolExecutor } from "./tools/executor/executor.js";
+import { MemoryEngine } from "./memory/memory-engine.js";
 import { MemoryService } from "./memory/service.js";
 import { TaskService } from "./tasks/service.js";
 import { Scheduler } from "./scheduler/index.js";
@@ -96,6 +97,7 @@ export class AelvoApplication {
   readonly registry: ToolRegistry;
   readonly executor: ToolExecutor;
   readonly memory: MemoryService;
+  readonly memoryEngine: MemoryEngine;
   readonly tasks: TaskService;
   readonly scheduler: Scheduler;
   readonly runs: RunStore;
@@ -232,6 +234,7 @@ export class AelvoApplication {
     });
 
     this.memory = new MemoryService(this.db);
+    this.memoryEngine = new MemoryEngine(this.db, this.memory);
     this.tasks = new TaskService(this.db);
     this.scheduler = new Scheduler(this.db, this.tasks, { policy: this.policy, audit: this.audit });
     this.runs = new RunStore(this.db);
@@ -239,6 +242,7 @@ export class AelvoApplication {
     this.verifier = new RunVerifier();
     this.context = new ContextBuilder({
       memory: this.memory,
+      memoryEngine: this.memoryEngine,
       workspaceRoot: this.config.workspaceRoot,
     });
     this.coordinator = new RunCoordinator({
@@ -246,6 +250,7 @@ export class AelvoApplication {
       registry: this.registry,
       executor: this.executor,
       memory: this.memory,
+      memoryEngine: this.memoryEngine,
       context: this.context,
       approvals: this.approvals,
       policy: this.policy,
@@ -296,6 +301,7 @@ export class AelvoApplication {
       gateway: this._gateway,
       checkpoints: this.checkpoints,
       events: this.events,
+      memoryEngine: this.memoryEngine,
     });
     this.taskRunner = new TaskRunner({
       tasks: this.tasks,

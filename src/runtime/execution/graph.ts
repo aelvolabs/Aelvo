@@ -843,20 +843,156 @@ export class GraphExecutionEngine {
     options.onEvent?.({ type: "graph.started", graphId: this.graph.id, order });
 
     try {
-      let waves = 0;
+      const limit = Math.max(1, options.maxConcurrent ?? 8);
+      const critWeight = (c: Criticality): number => (c === "critical" ? 3 : c === "important" ? 2 : 1);
+      let cpLengths =
+        options.schedulingPolicy === "critical_path"
+          ? this.graph.computeRemainingCriticalPathLengths()
+          : undefined;
+      let lastGraphVersion = this.graph.version;
+
+      const remainingDeps = new Map<string, number>();
+      const readyQueue: string[] = [];
+      const inReadyOrActive = new Set<string>();
+      const active = new Map<string, Promise<void>>();
+
+      const syncGraphState = (): void => {
+        if (this.graph.version !== lastGraphVersion) {
+          lastGraphVersion = this.graph.version;
+          if (options.schedulingPolicy === "critical_path") {
+            cpLengths = this.graph.computeRemainingCriticalPathLengths();
+          }
+        }
+        for (const node of this.graph.allNodes()) {
+          if (node.state === "completed") {
+            completed.add(node.id);
+            settled.add(node.id);
+            continue;
+          }
+          if (node.state === "skipped") {
+            skipped.add(node.id);
+            settled.add(node.id);
+            continue;
+          }
+          if (node.state === "blocked") {
+            blocked.add(node.id);
+            settled.add(node.id);
+            continue;
+          }
+          if (node.state === "failed") {
+            failed.add(node.id);
+            settled.add(node.id);
+            continue;
+          }
+          if (node.state === "pending" && !inReadyOrActive.has(node.id)) {
+            const deps = this.graph.dependencyIds(node.id);
+            const unsatisfied = deps.filter((d) => !completed.has(d)).length;
+            remainingDeps.set(node.id, unsatisfied);
+            if (unsatisfied === 0) {
+              readyQueue.push(node.id);
+              inReadyOrActive.add(node.id);
+            }
+          }
+        }
+      };
+
+      const popNextReady = (): string | undefined => {
+        if (readyQueue.length === 0) return undefined;
+        if (cpLengths !== undefined && readyQueue.length > 1) {
+          readyQueue.sort((a, b) => {
+            const na = this.graph.requireNode(a);
+            const nb = this.graph.requireNode(b);
+            const cDiff = critWeight(nb.criticality) - critWeight(na.criticality);
+            if (cDiff !== 0) return cDiff;
+            const cpDiff = (cpLengths!.get(b) ?? 0) - (cpLengths!.get(a) ?? 0);
+            if (cpDiff !== 0) return cpDiff;
+            return nb.priority - na.priority;
+          });
+        }
+        return readyQueue.shift();
+      };
+
+      syncGraphState();
+      let dispatches = 0;
+      const maxDispatches = this.maxRetryCycles + this.graph.allNodes().length * 2 + 10;
+
       while (settled.size < this.graph.allNodes().length) {
         if (options.signal?.aborted === true) throw new AelvoError("EXECUTION_ABORTED", "Graph execution cancelled");
-        if (waves > this.maxRetryCycles + this.graph.allNodes().length + 1) {
-          throw new AelvoError("EXECUTION_FAILED", "Graph made no progress");
-        }
-        if (options.maxWaves !== undefined && waves >= options.maxWaves) break;
-        waves += 1;
 
-        const rawReady = this.graph.getReadyNodes(completed);
-        if (rawReady.length === 0) {
-          // Nothing runnable: every remaining pending node depends on a node
-          // that failed, was blocked or was skipped. Mark it blocked, never
-          // "completed".
+        // Dispatch all eligible ready nodes up to concurrency limit without waiting for unrelated branches
+        while (active.size < limit && readyQueue.length > 0) {
+          if (options.maxWaves !== undefined && dispatches >= options.maxWaves * limit) break;
+          if (dispatches > maxDispatches) {
+            throw new AelvoError("EXECUTION_FAILED", "Graph made no progress");
+          }
+          const nodeId = popNextReady();
+          if (nodeId === undefined) break;
+          const node = this.graph.getNode(nodeId);
+          if (node === undefined || node.state !== "pending") {
+            inReadyOrActive.delete(nodeId);
+            continue;
+          }
+
+          if (!this.edgeConditionsPass(node)) {
+            node.transition("skipped", "Incoming edge condition did not match");
+            skipped.add(node.id);
+            settled.add(node.id);
+            inReadyOrActive.delete(node.id);
+            continue;
+          }
+
+          const budgetRes = options.subBudget?.reserve(node.id, node.criticality, node.estimatedSteps);
+          if (options.subBudget !== undefined && budgetRes === null) {
+            node.transition("skipped", "Sub-budget exhausted for node tier");
+            skipped.add(node.id);
+            settled.add(node.id);
+            inReadyOrActive.delete(node.id);
+            continue;
+          }
+
+          dispatches += 1;
+          this.applyIncomingTransformers(node);
+
+          const task = (async () => {
+            await this.runNode(node, context, completed, failed, options);
+            budgetRes?.reconcile(node.estimatedSteps);
+            inReadyOrActive.delete(node.id);
+
+            if (node.state === "completed") {
+              settled.add(node.id);
+              for (const succId of this.graph.dependentIds(node.id)) {
+                const succ = this.graph.getNode(succId);
+                if (!succ || succ.state !== "pending" || inReadyOrActive.has(succId)) continue;
+                const nextCount = Math.max(0, (remainingDeps.get(succId) ?? 1) - 1);
+                remainingDeps.set(succId, nextCount);
+                if (nextCount === 0 && this.graph.dependencyIds(succId).every((d) => completed.has(d))) {
+                  readyQueue.push(succId);
+                  inReadyOrActive.add(succId);
+                }
+              }
+            } else {
+              let recovered = false;
+              if (node.state === "failed" && options.onNodeFailed !== undefined) {
+                recovered = await options.onNodeFailed(node, this.graph);
+                if (recovered) {
+                  failed.delete(node.id);
+                  const afterState = node.state as NodeState;
+                  if (afterState === "completed") completed.add(node.id);
+                  syncGraphState();
+                }
+              }
+              if (!recovered || (node.state as NodeState) !== "pending") {
+                settled.add(node.id);
+              }
+            }
+          })().finally(() => {
+            active.delete(node.id);
+          });
+
+          active.set(node.id, task);
+        }
+
+        if (active.size === 0 && readyQueue.length === 0) {
           for (const node of this.graph.allNodes()) {
             if (node.state !== "pending") continue;
             node.transition("blocked", "Dependencies did not complete");
@@ -866,67 +1002,11 @@ export class GraphExecutionEngine {
           break;
         }
 
-        const cpLengths =
-          options.schedulingPolicy === "critical_path"
-            ? this.graph.computeRemainingCriticalPathLengths()
-            : undefined;
-        const critWeight = (c: Criticality): number => (c === "critical" ? 3 : c === "important" ? 2 : 1);
-        const ready =
-          cpLengths !== undefined
-            ? [...rawReady].sort((a, b) => {
-                const na = this.graph.requireNode(a);
-                const nb = this.graph.requireNode(b);
-                const cDiff = critWeight(nb.criticality) - critWeight(na.criticality);
-                if (cDiff !== 0) return cDiff;
-                const cpDiff = (cpLengths.get(b) ?? 0) - (cpLengths.get(a) ?? 0);
-                if (cpDiff !== 0) return cpDiff;
-                return nb.priority - na.priority;
-              })
-            : rawReady;
-
-        const limit = Math.max(1, options.maxConcurrent ?? 8);
-        let cursor = 0;
-        const worker = async (): Promise<void> => {
-          while (cursor < ready.length) {
-            const idx = cursor;
-            cursor += 1;
-            const nodeId = ready[idx];
-            if (nodeId === undefined) continue;
-            const node = this.graph.requireNode(nodeId);
-            if (!this.edgeConditionsPass(node)) {
-              node.transition("skipped", "Incoming edge condition did not match");
-              skipped.add(node.id);
-              settled.add(node.id);
-              continue;
-            }
-            const budgetRes = options.subBudget?.reserve(node.id, node.criticality, node.estimatedSteps);
-            if (options.subBudget !== undefined && budgetRes === null) {
-              node.transition("skipped", "Sub-budget exhausted for node tier");
-              skipped.add(node.id);
-              settled.add(node.id);
-              continue;
-            }
-            this.applyIncomingTransformers(node);
-            await this.runNode(node, context, completed, failed, options);
-            if (node.state === "completed") {
-              budgetRes?.reconcile(node.estimatedSteps);
-              settled.add(node.id);
-            } else {
-              budgetRes?.reconcile(node.estimatedSteps);
-              if (node.state === "failed" && options.onNodeFailed !== undefined) {
-                const recovered = await options.onNodeFailed(node, this.graph);
-                if (recovered) {
-                  failed.delete(node.id);
-                  const afterState = node.state as NodeState;
-                  if (afterState === "completed") completed.add(node.id);
-                  if (afterState === "pending") continue;
-                }
-              }
-              settled.add(node.id);
-            }
-          }
-        };
-        await Promise.all(Array.from({ length: Math.min(limit, ready.length) }, () => worker()));
+        if (active.size > 0) {
+          await Promise.race(active.values());
+        } else if (options.maxWaves !== undefined && dispatches >= options.maxWaves * limit) {
+          break;
+        }
       }
     } catch (error) {
       options.onEvent?.({

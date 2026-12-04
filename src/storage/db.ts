@@ -51,20 +51,39 @@ export class Db {
     return this.statement(sql).get(...params) as T | undefined;
   }
 
+  private txDepth = 0;
+
   transaction<T>(fn: () => T): T {
-    this.handle.exec("BEGIN IMMEDIATE");
+    const depth = this.txDepth;
+    const sp = `sp_${depth}`;
+    if (depth === 0) {
+      this.handle.exec("BEGIN IMMEDIATE");
+    } else {
+      this.handle.exec(`SAVEPOINT ${sp}`);
+    }
+    this.txDepth = depth + 1;
     try {
       const value = fn();
-      this.handle.exec("COMMIT");
+      if (depth === 0) {
+        this.handle.exec("COMMIT");
+      } else {
+        this.handle.exec(`RELEASE ${sp}`);
+      }
       return value;
     } catch (error) {
       try {
-        this.handle.exec("ROLLBACK");
+        if (depth === 0) {
+          this.handle.exec("ROLLBACK");
+        } else {
+          this.handle.exec(`ROLLBACK TO ${sp}; RELEASE ${sp}`);
+        }
       } catch {
         // The original failure is the one that matters; a rollback failure
         // still leaves the connection usable or throws on the next use.
       }
       throw error;
+    } finally {
+      this.txDepth = depth;
     }
   }
 

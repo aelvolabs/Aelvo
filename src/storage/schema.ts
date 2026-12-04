@@ -181,4 +181,114 @@ export const MIGRATIONS: Migration[] = [
       ALTER TABLE credential_metadata ADD COLUMN is_valid INTEGER NOT NULL DEFAULT 1;
     `,
   },
+  {
+    version: 6,
+    name: "hybrid_memory_and_learning",
+    sql: `
+      CREATE TABLE IF NOT EXISTS memory_metadata (
+        item_id TEXT PRIMARY KEY REFERENCES memory_items(id) ON DELETE CASCADE,
+        category TEXT NOT NULL DEFAULT 'semantic'
+          CHECK (category IN ('semantic','episodic','procedural','personal','working','failure')),
+        importance REAL NOT NULL DEFAULT 0.5,
+        access_count INTEGER NOT NULL DEFAULT 0,
+        last_accessed_at TEXT,
+        last_verified_at TEXT,
+        privacy TEXT NOT NULL DEFAULT 'workspace_private'
+          CHECK (privacy IN ('public','workspace_private','local_only','credential_excluded')),
+        expires_at TEXT,
+        tenant_scope TEXT NOT NULL DEFAULT 'personal',
+        workspace_scope TEXT NOT NULL DEFAULT '',
+        verification_state TEXT NOT NULL DEFAULT 'unverified'
+          CHECK (verification_state IN ('unverified','verified','disputed')),
+        version INTEGER NOT NULL DEFAULT 1,
+        deleted_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS memory_metadata_cat_idx
+        ON memory_metadata(category, tenant_scope, deleted_at, expires_at);
+
+      CREATE TABLE IF NOT EXISTS memory_embeddings (
+        item_id TEXT PRIMARY KEY REFERENCES memory_items(id) ON DELETE CASCADE,
+        model_id TEXT NOT NULL,
+        dimensions INTEGER NOT NULL,
+        model_version TEXT NOT NULL DEFAULT '1',
+        vector_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS memory_entities (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        entity_type TEXT NOT NULL,
+        aliases_json TEXT NOT NULL DEFAULT '[]',
+        scope TEXT NOT NULL DEFAULT 'personal',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS memory_entities_name_idx ON memory_entities(name, scope);
+
+      CREATE TABLE IF NOT EXISTS memory_relationships (
+        id TEXT PRIMARY KEY,
+        source_entity_id TEXT NOT NULL REFERENCES memory_entities(id) ON DELETE CASCADE,
+        target_entity_id TEXT NOT NULL REFERENCES memory_entities(id) ON DELETE CASCADE,
+        relation_type TEXT NOT NULL,
+        memory_id TEXT REFERENCES memory_items(id) ON DELETE SET NULL,
+        confidence REAL NOT NULL DEFAULT 0.7,
+        provenance TEXT NOT NULL,
+        valid_from TEXT NOT NULL,
+        valid_to TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS memory_rel_src_idx ON memory_relationships(source_entity_id, relation_type, valid_to);
+      CREATE INDEX IF NOT EXISTS memory_rel_tgt_idx ON memory_relationships(target_entity_id, relation_type, valid_to);
+
+      CREATE TABLE IF NOT EXISTS memory_experiences (
+        id TEXT PRIMARY KEY,
+        objective_category TEXT NOT NULL,
+        environment_summary TEXT NOT NULL,
+        plan_structure_json TEXT NOT NULL,
+        tools_json TEXT NOT NULL,
+        verification_outcome TEXT NOT NULL,
+        failure_category TEXT,
+        recovery_action TEXT,
+        recovery_succeeded INTEGER,
+        completed INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        tokens_used INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        evidence_ref TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS memory_exp_cat_idx ON memory_experiences(objective_category, created_at);
+
+      CREATE TABLE IF NOT EXISTS memory_procedures (
+        id TEXT PRIMARY KEY,
+        task_category TEXT NOT NULL,
+        preconditions_json TEXT NOT NULL,
+        required_capabilities_json TEXT NOT NULL,
+        tools_json TEXT NOT NULL,
+        verification_reqs_json TEXT NOT NULL,
+        recovery_strategies_json TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        successes INTEGER NOT NULL DEFAULT 0,
+        last_used_at TEXT,
+        scope TEXT NOT NULL DEFAULT 'personal',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS memory_proc_cat_idx ON memory_procedures(task_category, scope);
+
+      CREATE TABLE IF NOT EXISTS memory_user_model (
+        key TEXT PRIMARY KEY,
+        trait_type TEXT NOT NULL,
+        value TEXT NOT NULL,
+        source TEXT NOT NULL,
+        confidence REAL NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS memory_suppressions (
+        pattern_hash TEXT PRIMARY KEY,
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+    `,
+  },
 ];
