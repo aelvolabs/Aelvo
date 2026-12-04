@@ -266,11 +266,14 @@ fn handle_request(req: &Request) -> Result<RunResult, String> {
     let mut workspace_intel = workspace_intelligence::WorkspaceIntelligence::new(&req.workspace_root)
         .map_err(|e| format!("Workspace intelligence init failed: {}", e))?;
     for approved in &req.approved_directories {
-        let _ = workspace_intel.add_zone(
-            "approved_dir",
-            approved,
-            workspace_intelligence::ZoneAccess::ReadWrite,
-        );
+        if let Ok(canonical) = std::fs::canonicalize(approved) {
+            workspace_intel.add_zone(workspace_intelligence::Zone {
+                path: canonical,
+                access: workspace_intelligence::ZoneAccess::ReadOnly,
+                description: "Approved directory (read-only by default)".to_string(),
+                immutable_files: false,
+            });
+        }
     }
 
     let mut checkpoint_mgr = req

@@ -1,4 +1,7 @@
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { arch, cpus, freemem, platform, totalmem, uptime } from "node:os";
+import { join } from "node:path";
 import type { Logger } from "../observability/logger.js";
 import type { EventBus } from "../runtime/events/bus.js";
 import type { PolicyService } from "../security/policies/policy.js";
@@ -7,9 +10,13 @@ import { AelvoError } from "../shared/errors/index.js";
 import { newId } from "../shared/ids.js";
 import {
   MAX_IPC_MESSAGE_BYTES,
+  MEDIA_FRAME_HEADER_BYTES,
+  MEDIA_FRAME_MAGIC,
+  MediaFrameDecoder,
   NATIVE_PROTOCOL_VERSION,
   NativeEventSchema,
   NativeResponseSchema,
+  type MediaFrame,
   type NativeCancel,
   type NativeRequest,
   type NativeResourceSnapshot,
@@ -22,9 +29,86 @@ const MAX_PENDING_REQUESTS = 64;
 
 export interface NativeWorkerTransport {
   send(jsonLine: string): void;
+  sendBinary?(frame: Buffer): void;
   onMessage(handler: (jsonLine: string) => void): void;
+  onBinary?(handler: (frame: MediaFrame) => void): void;
   onExit(handler: (code: number | null) => void): void;
   close(): Promise<void>;
+}
+
+export function resolveNativeWorkerBinary(packageRoot = process.cwd()): string | undefined {
+  const exe = process.platform === "win32" ? "aelvo_native_worker.exe" : "aelvo_native_worker";
+  const candidates = [
+    join(packageRoot, "native_worker", "target", "release", exe),
+    join(packageRoot, "native_worker", "target", "debug", exe),
+    join(packageRoot, "bin", exe),
+  ];
+  return candidates.find((p) => existsSync(p));
+}
+
+export function createStdioWorkerTransport(binaryPath: string): NativeWorkerTransport {
+  const child = spawn(binaryPath, [], {
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  let msgHandler: ((line: string) => void) | undefined;
+  let binHandler: ((frame: MediaFrame) => void) | undefined;
+  let exitHandler: ((code: number | null) => void) | undefined;
+  let stdoutBuf: Buffer = Buffer.alloc(0);
+  const frameDecoder = new MediaFrameDecoder();
+
+  child.stdout?.on("data", (chunk: Buffer) => {
+    stdoutBuf = stdoutBuf.byteLength === 0 ? chunk : Buffer.concat([stdoutBuf, chunk]);
+    while (stdoutBuf.byteLength > 0) {
+      if (stdoutBuf.byteLength >= 4 && stdoutBuf.subarray(0, 4).equals(MEDIA_FRAME_MAGIC)) {
+        if (stdoutBuf.byteLength < MEDIA_FRAME_HEADER_BYTES) break;
+        const payloadLen = stdoutBuf.readUInt32BE(20);
+        const total = MEDIA_FRAME_HEADER_BYTES + payloadLen;
+        if (stdoutBuf.byteLength < total) break;
+        const slice = stdoutBuf.subarray(0, total);
+        stdoutBuf = stdoutBuf.subarray(total);
+        for (const f of frameDecoder.push(slice)) {
+          binHandler?.(f);
+        }
+      } else {
+        const nl = stdoutBuf.indexOf(0x0a);
+        if (nl === -1) break;
+        const line = stdoutBuf.subarray(0, nl).toString("utf8").trim();
+        stdoutBuf = stdoutBuf.subarray(nl + 1);
+        if (line.length > 0) msgHandler?.(line);
+      }
+    }
+  });
+
+  child.on("exit", (code) => exitHandler?.(code));
+
+  return {
+    send(jsonLine: string): void {
+      child.stdin?.write(`${jsonLine}\n`);
+    },
+    sendBinary(frame: Buffer): void {
+      child.stdin?.write(frame);
+    },
+    onMessage(handler: (jsonLine: string) => void): void {
+      msgHandler = handler;
+    },
+    onBinary(handler: (frame: MediaFrame) => void): void {
+      binHandler = handler;
+    },
+    onExit(handler: (code: number | null) => void): void {
+      exitHandler = handler;
+    },
+    async close(): Promise<void> {
+      try {
+        child.stdin?.end();
+      } catch {
+        // ignore
+      }
+      if (!child.killed) {
+        child.kill();
+      }
+    },
+  };
 }
 
 interface PendingEntry {
@@ -43,6 +127,8 @@ export class NativeWorkerBridge {
   private restartCount = 0;
   private readonly maxRestarts = 3;
 
+  private readonly binaryListeners = new Set<(frame: MediaFrame) => void>();
+
   constructor(
     private readonly deps: {
       readonly sandbox: SandboxBridge;
@@ -52,6 +138,18 @@ export class NativeWorkerBridge {
       readonly createTransport?: () => Promise<NativeWorkerTransport>;
     },
   ) {}
+
+  onBinaryFrame(listener: (frame: MediaFrame) => void): () => void {
+    this.binaryListeners.add(listener);
+    return () => this.binaryListeners.delete(listener);
+  }
+
+  sendBinaryFrame(frame: Buffer): void {
+    if (!this.transport?.sendBinary || this.state !== "ready") {
+      throw new AelvoError("TOOL_UNAVAILABLE", "Native worker binary stream is not ready");
+    }
+    this.transport.sendBinary(frame);
+  }
 
   getState(): NativeWorkerState {
     return this.state;
@@ -82,6 +180,10 @@ export class NativeWorkerBridge {
       const transport = await this.deps.createTransport();
       this.transport = transport;
       transport.onMessage((line) => this.handleIncomingLine(line, myGen));
+      transport.onBinary?.((frame) => {
+        if (myGen !== this.generation) return;
+        for (const l of this.binaryListeners) l(frame);
+      });
       transport.onExit((code) => this.handleWorkerExit(code, myGen));
 
       this.state = "handshaking";
@@ -319,12 +421,13 @@ export class NativeWorkerBridge {
         "system.resources",
         "media.frame_codec",
         ...(sandboxVerified ? ["sandbox.fs_jail", "sandbox.process_supervision"] : []),
-        ...(nativeWorkerVerified ? ["worker.handshake", "worker.heartbeat"] : []),
+        ...(nativeWorkerVerified
+          ? ["worker.handshake", "worker.heartbeat", "audio.devices", "audio.resample", "audio.vad_process"]
+          : []),
       ],
       unsupportedOperations: [
         ...(!sandboxVerified ? ["sandbox.compiled_binary_unavailable"] : []),
-        "audio.physical_capture",
-        "audio.physical_playback",
+        ...(!nativeWorkerVerified ? ["audio.physical_capture", "audio.physical_playback"] : []),
         "perception.screen_capture",
         "os.global_hotkeys",
       ],

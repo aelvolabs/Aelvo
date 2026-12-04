@@ -1235,7 +1235,7 @@ pub fn search_code(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
             continue;
         }
 
-        let Ok(mut file) = jail.open_verified_read(rel_path) else {
+        let Ok(mut file) = jail.open_verified_read(Path::new(rel_path)) else {
             continue;
         };
         if let Ok(meta) = file.metadata() {

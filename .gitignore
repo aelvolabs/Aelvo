@@ -68,6 +68,7 @@ audit_artifacts/
 
 # Rust build artifacts
 sandbox_core/target/
+native_worker/target/
 
 # SQLite sidecars (may contain credential data)
 *.db-shm

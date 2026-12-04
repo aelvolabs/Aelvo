@@ -450,90 +450,91 @@ describe.runIf(HAS_NATIVE_BINARY)("Module 03B — Real Compiled Rust sandbox_cor
 
       // 1. Secret env isolation check using Node executable explicitly allowed
       const ctx = { runId: "r_proc_1", sessionId: "s_proc", signal: new AbortController().signal, userInitiated: false };
-      const envRec = await app.executor.execute(
-        {
-          id: "c_env",
-          name: "execute_process",
-          arguments: {
-            executable: process.execPath,
-            args: ["-e", "console.log(process.env.GEMINI_API_KEY || 'NO_SECRET')"],
-            allowedExecutables: ["node", "node.exe", process.execPath],
-          },
+      const execApproved = async (
+        call: { id: string; name: string; arguments: Record<string, unknown> },
+        c = ctx,
+      ) => {
+        const first = await app.executor.execute(call, c);
+        if (first.status === "approval_required" && first.approval) {
+          app.approvals.approve(first.approval.id, "user");
+          return app.executor.execute(call, c, { approvalId: first.approval.id });
+        }
+        return first;
+      };
+      const envRec = await execApproved({
+        id: "c_env",
+        name: "execute_process",
+        arguments: {
+          executable: process.execPath,
+          args: ["-e", "console.log(process.env.GEMINI_API_KEY || 'NO_SECRET')"],
+          allowedExecutables: ["node", "node.exe", process.execPath],
         },
-        ctx,
-      );
+      });
       expect(envRec.status).toBe("succeeded");
       const envData = envRec.outcome?.data as Record<string, unknown>;
       expect(String(envData["stdout"]).trim()).toBe("NO_SECRET");
       expect((envData["enforcement"] as Record<string, unknown>)["process_supervised"]).toBe(true);
 
-      // 2. Shell interpreter explicitly denied even under allowProcessExec=true
-      const shellRec = await app.executor.execute(
-        {
-          id: "c_shell",
-          name: "execute_process",
-          arguments: {
-            executable: process.platform === "win32" ? "cmd.exe" : "sh",
-            args: [process.platform === "win32" ? "/C" : "-c", "echo pwned"],
-          },
+      // 2. Shell interpreter explicitly denied natively even if approved under allowProcessExec=true
+      const shellRec = await execApproved({
+        id: "c_shell",
+        name: "execute_process",
+        arguments: {
+          executable: process.platform === "win32" ? "cmd.exe" : "sh",
+          args: [process.platform === "win32" ? "/C" : "-c", "echo pwned"],
         },
-        ctx,
-      );
+      });
       expect(shellRec.status).toBe("denied");
 
       // 3. Output cap truncation check
-      const floodRec = await app.executor.execute(
-        {
-          id: "c_flood",
-          name: "execute_process",
-          arguments: {
-            executable: process.execPath,
-            args: ["-e", "process.stdout.write('A'.repeat(400000))"],
-            allowedExecutables: ["node", "node.exe", process.execPath],
-          },
+      const floodRec = await execApproved({
+        id: "c_flood",
+        name: "execute_process",
+        arguments: {
+          executable: process.execPath,
+          args: ["-e", "process.stdout.write('A'.repeat(400000))"],
+          allowedExecutables: ["node", "node.exe", process.execPath],
         },
-        ctx,
-      );
+      });
       expect(floodRec.status).toBe("succeeded");
       const floodData = floodRec.outcome?.data as Record<string, unknown>;
       expect(floodData["outputTruncated"]).toBe(true);
       expect(String(floodData["stdout"])).toContain("OUTPUT TRUNCATED");
 
       // 4. Timeout terminates long-running process cleanly
-      const timeoutRec = await app.executor.execute(
-        {
-          id: "c_timeout",
-          name: "execute_process",
-          arguments: {
-            executable: process.execPath,
-            args: ["-e", "setTimeout(() => {}, 30000)"],
-            timeoutSeconds: 1,
-            allowedExecutables: ["node", "node.exe", process.execPath],
-          },
+      const timeoutRec = await execApproved({
+        id: "c_timeout",
+        name: "execute_process",
+        arguments: {
+          executable: process.execPath,
+          args: ["-e", "setTimeout(() => {}, 30000)"],
+          timeoutSeconds: 1,
+          allowedExecutables: ["node", "node.exe", process.execPath],
         },
-        ctx,
-      );
+      });
       expect(timeoutRec.status).toBe("failed");
       expect(timeoutRec.error?.code).toBe("EXECUTION_TIMEOUT");
 
       // 5. Emergency stop cancels in-flight native process and terminates child + grandchild
       const grandchildPidFile = join(workspace, "grandchild.pid");
-      const sleeper = app.executor.execute(
-        {
-          id: "c_tree",
-          name: "execute_process",
-          arguments: {
-            executable: process.execPath,
-            args: [
-              "-e",
-              `const { spawn } = require('node:child_process'); const fs = require('node:fs'); const ch = spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 30000)'], { stdio: 'ignore' }); fs.writeFileSync(${JSON.stringify(grandchildPidFile)}, String(ch.pid)); setTimeout(()=>{}, 30000);`,
-            ],
-            timeoutSeconds: 20,
-            allowedExecutables: ["node", "node.exe", process.execPath],
-          },
+      const treeCtx = { runId: "r_tree", sessionId: "s_proc", signal: new AbortController().signal, userInitiated: false };
+      const treeCall = {
+        id: "c_tree",
+        name: "execute_process",
+        arguments: {
+          executable: process.execPath,
+          args: [
+            "-e",
+            `const { spawn } = require('node:child_process'); const fs = require('node:fs'); const ch = spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 30000)'], { stdio: 'ignore' }); fs.writeFileSync(${JSON.stringify(grandchildPidFile)}, String(ch.pid)); setTimeout(()=>{}, 30000);`,
+          ],
+          timeoutSeconds: 20,
+          allowedExecutables: ["node", "node.exe", process.execPath],
         },
-        { runId: "r_tree", sessionId: "s_proc", signal: new AbortController().signal, userInitiated: false },
-      );
+      };
+      const preTree = await app.executor.execute(treeCall, treeCtx);
+      expect(preTree.status).toBe("approval_required");
+      app.approvals.approve(preTree.approval!.id, "user");
+      const sleeper = app.executor.execute(treeCall, treeCtx, { approvalId: preTree.approval!.id });
 
       // Wait until grandchild PID file is written, then trigger EmergencyStop
       const waitStart = Date.now();

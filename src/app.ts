@@ -36,7 +36,12 @@ import { NotificationService } from "./autonomy/notifications.js";
 import { ObjectiveManager } from "./autonomy/objectives.js";
 import { AutonomousSchedulerRuntime } from "./autonomy/scheduler-runtime.js";
 import { EventTriggerEngine, ProactiveAdvisor } from "./autonomy/triggers.js";
-import { NativeWorkerBridge } from "./native/bridge.js";
+import { NativeAudioController } from "./native/audio-controller.js";
+import {
+  createStdioWorkerTransport,
+  NativeWorkerBridge,
+  resolveNativeWorkerBinary,
+} from "./native/bridge.js";
 import { MemoryEngine } from "./memory/memory-engine.js";
 import { MemoryService } from "./memory/service.js";
 import { TaskService } from "./tasks/service.js";
@@ -127,6 +132,7 @@ export class AelvoApplication {
   readonly proactive: ProactiveAdvisor;
   readonly autonomy: AutonomousSchedulerRuntime;
   readonly native: NativeWorkerBridge;
+  readonly audio: NativeAudioController;
 
   get providerCredentialSource(): ProviderCredentialSource {
     return this._providerCredentialSource;
@@ -352,12 +358,17 @@ export class AelvoApplication {
       logger: this.logger,
       memoryEngine: this.memoryEngine,
     });
+    const workerBin = resolveNativeWorkerBinary(options.packageRoot ?? process.cwd());
     this.native = new NativeWorkerBridge({
       sandbox: this.sandbox,
       policy: this.policy,
       events: this.events,
       logger: this.logger,
+      ...(workerBin
+        ? { createTransport: async () => createStdioWorkerTransport(workerBin) }
+        : {}),
     });
+    this.audio = new NativeAudioController(this.native);
     this.health = new HealthMonitor();
     this.health.register("storage", () => {
       const check = this.db.get<{ quick_check: string }>("PRAGMA quick_check");
@@ -622,6 +633,7 @@ export class AelvoApplication {
   }
 
   close(): void {
+    void this.audio.stopAll();
     void this.native.stop();
     this.autonomy.stop();
     this.live.close();
