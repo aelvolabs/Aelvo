@@ -235,13 +235,15 @@ impl Auditor {
 
     /// Log a path traversal blocked event.
     pub fn log_traversal_blocked(&mut self, path: &str, resolved: &str) {
+        let safe_path = self.redact_string(path);
+        let safe_resolved = self.redact_string(resolved);
         self.emit_event(
             SecurityEvent::PathTraversalBlocked,
             "path_operation",
             "denied",
             json!({
-                "original_path": path,
-                "resolved_path": resolved,
+                "original_path": safe_path,
+                "resolved_path": safe_resolved,
                 "reason": "Path traversal detected: resolved path is outside jail boundary",
             }),
         );

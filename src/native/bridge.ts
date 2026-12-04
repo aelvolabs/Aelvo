@@ -1,0 +1,339 @@
+import { arch, cpus, freemem, platform, totalmem, uptime } from "node:os";
+import type { Logger } from "../observability/logger.js";
+import type { EventBus } from "../runtime/events/bus.js";
+import type { PolicyService } from "../security/policies/policy.js";
+import type { SandboxBridge } from "../security/sandbox/index.js";
+import { AelvoError } from "../shared/errors/index.js";
+import { newId } from "../shared/ids.js";
+import {
+  MAX_IPC_MESSAGE_BYTES,
+  NATIVE_PROTOCOL_VERSION,
+  NativeEventSchema,
+  NativeResponseSchema,
+  type NativeCancel,
+  type NativeRequest,
+  type NativeResourceSnapshot,
+  type NativeResponse,
+  type NativeWorkerState,
+  type PlatformCapabilityMatrix,
+} from "./protocol.js";
+
+const MAX_PENDING_REQUESTS = 64;
+
+export interface NativeWorkerTransport {
+  send(jsonLine: string): void;
+  onMessage(handler: (jsonLine: string) => void): void;
+  onExit(handler: (code: number | null) => void): void;
+  close(): Promise<void>;
+}
+
+interface PendingEntry {
+  readonly requestId: string;
+  readonly generation: number;
+  readonly timer: NodeJS.Timeout;
+  readonly resolve: (res: NativeResponse) => void;
+  readonly reject: (err: Error) => void;
+}
+
+export class NativeWorkerBridge {
+  private state: NativeWorkerState = "not_started";
+  private generation = 0;
+  private transport: NativeWorkerTransport | undefined;
+  private readonly pending = new Map<string, PendingEntry>();
+  private restartCount = 0;
+  private readonly maxRestarts = 3;
+
+  constructor(
+    private readonly deps: {
+      readonly sandbox: SandboxBridge;
+      readonly policy?: PolicyService;
+      readonly events?: EventBus;
+      readonly logger?: Logger;
+      readonly createTransport?: () => Promise<NativeWorkerTransport>;
+    },
+  ) {}
+
+  getState(): NativeWorkerState {
+    return this.state;
+  }
+
+  getGeneration(): number {
+    return this.generation;
+  }
+
+  async start(): Promise<void> {
+    if (this.state === "ready" || this.state === "starting" || this.state === "handshaking") {
+      return;
+    }
+    if (this.deps.policy?.isEmergencyStopActive()) {
+      throw new AelvoError("EMERGENCY_STOP", "Emergency stop is active; native worker startup blocked");
+    }
+    if (!this.deps.createTransport) {
+      // No native worker binary compiled/configured on host; remain safely not_started
+      this.state = "not_started";
+      return;
+    }
+
+    this.state = "starting";
+    this.generation += 1;
+    const myGen = this.generation;
+
+    try {
+      const transport = await this.deps.createTransport();
+      this.transport = transport;
+      transport.onMessage((line) => this.handleIncomingLine(line, myGen));
+      transport.onExit((code) => this.handleWorkerExit(code, myGen));
+
+      this.state = "handshaking";
+      const res = await this.request("worker.handshake", {}, { deadlineMs: 3_000 });
+      if (!res.ok) {
+        throw new Error(res.error?.message ?? "Native worker handshake rejected");
+      }
+      this.state = "ready";
+      this.restartCount = 0;
+    } catch (err) {
+      this.state = "failed";
+      await this.cleanupTransport();
+      throw err;
+    }
+  }
+
+  async request(
+    operation: string,
+    payload: Record<string, unknown> = {},
+    options: { readonly deadlineMs?: number; readonly signal?: AbortSignal } = {},
+  ): Promise<NativeResponse> {
+    if (this.deps.policy?.isEmergencyStopActive()) {
+      throw new AelvoError("EMERGENCY_STOP", "Emergency stop active; native IPC blocked");
+    }
+    if (options.signal?.aborted) {
+      throw new AelvoError("EXECUTION_ABORTED", "Native request cancelled before dispatch");
+    }
+    if (!this.transport || (this.state !== "ready" && this.state !== "handshaking")) {
+      throw new AelvoError("TOOL_UNAVAILABLE", `Native worker is not ready (state=${this.state})`);
+    }
+    if (this.pending.size >= MAX_PENDING_REQUESTS) {
+      throw new AelvoError("TOOL_QUEUE_FULL", `Native IPC pending queue full (max=${MAX_PENDING_REQUESTS})`);
+    }
+
+    const requestId = newId("nreq");
+    const generation = this.generation;
+    const deadlineMs = Math.max(50, Math.min(300_000, options.deadlineMs ?? 5_000));
+
+    const envelope: NativeRequest = {
+      protocolVersion: NATIVE_PROTOCOL_VERSION,
+      kind: "request",
+      requestId,
+      generation,
+      operation,
+      deadlineMs,
+      payload,
+    };
+
+    const serialized = JSON.stringify(envelope);
+    if (Buffer.byteLength(serialized, "utf8") > MAX_IPC_MESSAGE_BYTES) {
+      throw new AelvoError("TOOL_INPUT_INVALID", "Native IPC request exceeds maximum payload bytes");
+    }
+
+    return new Promise<NativeResponse>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pending.delete(requestId)) {
+          this.sendCancel(requestId, generation);
+          reject(new AelvoError("EXECUTION_TIMEOUT", `Native IPC request ${operation} timed out after ${deadlineMs}ms`));
+        }
+      }, deadlineMs);
+      timer.unref();
+
+      const onAbort = () => {
+        if (this.pending.delete(requestId)) {
+          clearTimeout(timer);
+          this.sendCancel(requestId, generation);
+          reject(new AelvoError("EXECUTION_ABORTED", `Native IPC request ${operation} cancelled`));
+        }
+      };
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+
+      this.pending.set(requestId, {
+        requestId,
+        generation,
+        timer,
+        resolve: (res) => {
+          clearTimeout(timer);
+          options.signal?.removeEventListener("abort", onAbort);
+          resolve(res);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          options.signal?.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      });
+
+      try {
+        this.transport!.send(serialized);
+      } catch (sendErr) {
+        this.pending.delete(requestId);
+        clearTimeout(timer);
+        options.signal?.removeEventListener("abort", onAbort);
+        reject(sendErr instanceof Error ? sendErr : new Error(String(sendErr)));
+      }
+    });
+  }
+
+  private sendCancel(requestId: string, generation: number): void {
+    if (!this.transport) return;
+    const msg: NativeCancel = {
+      protocolVersion: NATIVE_PROTOCOL_VERSION,
+      kind: "cancel",
+      requestId,
+      generation,
+    };
+    try {
+      this.transport.send(JSON.stringify(msg));
+    } catch {
+      // ignore transport send error during cancel
+    }
+  }
+
+  private handleIncomingLine(line: string, transportGen: number): void {
+    if (transportGen !== this.generation) {
+      // Reject late messages from an obsolete worker generation
+      return;
+    }
+    if (Buffer.byteLength(line, "utf8") > MAX_IPC_MESSAGE_BYTES) {
+      this.deps.logger?.warn({ generation: transportGen }, "Dropped oversized native IPC message");
+      return;
+    }
+
+    let raw: unknown;
+    try {
+      raw = JSON.parse(line);
+    } catch {
+      this.deps.logger?.warn({ generation: transportGen }, "Dropped malformed JSON from native worker");
+      return;
+    }
+
+    const respParsed = NativeResponseSchema.safeParse(raw);
+    if (respParsed.success) {
+      const resp = respParsed.data;
+      if (resp.generation !== this.generation) return;
+      const entry = this.pending.get(resp.requestId);
+      if (!entry) return; // Unknown or already-settled requestId ignored safely
+      this.pending.delete(resp.requestId);
+      entry.resolve(resp);
+      return;
+    }
+
+    const evtParsed = NativeEventSchema.safeParse(raw);
+    if (evtParsed.success) {
+      if (evtParsed.data.generation !== this.generation) return;
+      this.deps.events?.publish({
+        type: "system.notice",
+        level: "info",
+        message: `[native:${evtParsed.data.event}] ${JSON.stringify(evtParsed.data.payload).slice(0, 200)}`,
+      });
+    }
+  }
+
+  private handleWorkerExit(code: number | null, transportGen: number): void {
+    if (transportGen !== this.generation) return;
+    const wasStopping = this.state === "stopping" || this.state === "stopped";
+    this.state = wasStopping ? "stopped" : "failed";
+
+    for (const [id, entry] of this.pending.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(
+        new AelvoError(
+          "EXECUTION_FAILED",
+          `Native worker exited unexpectedly (code=${String(code)})`,
+        ),
+      );
+      this.pending.delete(id);
+    }
+    this.transport = undefined;
+
+    if (!wasStopping && this.restartCount < this.maxRestarts && !this.deps.policy?.isEmergencyStopActive()) {
+      this.restartCount += 1;
+    }
+  }
+
+  abortAll(reason = "Emergency stop"): number {
+    let aborted = 0;
+    for (const [id, entry] of this.pending.entries()) {
+      clearTimeout(entry.timer);
+      this.sendCancel(id, entry.generation);
+      entry.reject(new AelvoError("EMERGENCY_STOP", reason));
+      this.pending.delete(id);
+      aborted += 1;
+    }
+    return aborted;
+  }
+
+  async stop(): Promise<void> {
+    if (this.state === "stopped" || this.state === "not_started") return;
+    this.state = "stopping";
+    this.abortAll("Native worker stopping");
+    await this.cleanupTransport();
+    this.state = "stopped";
+  }
+
+  private async cleanupTransport(): Promise<void> {
+    const t = this.transport;
+    this.transport = undefined;
+    if (t) {
+      try {
+        await t.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+
+  observeSystemResources(): NativeResourceSnapshot {
+    return {
+      source: "node_os_observation",
+      platform: platform(),
+      arch: arch(),
+      cpuCount: cpus().length,
+      totalMemoryBytes: totalmem(),
+      freeMemoryBytes: freemem(),
+      processRssBytes: process.memoryUsage().rss,
+      uptimeSeconds: Math.round(uptime()),
+      observedAt: new Date().toISOString(),
+    };
+  }
+
+  capabilities(): PlatformCapabilityMatrix {
+    const sb = this.deps.sandbox.status();
+    const sandboxVerified = sb.readiness === "AVAILABLE_AND_VERIFIED";
+    const nativeWorkerVerified = this.state === "ready";
+    return {
+      os: platform(),
+      arch: arch(),
+      protocolVersion: NATIVE_PROTOCOL_VERSION,
+      workerVersion: "0.1.0",
+      workerState: this.state,
+      sandboxVerified,
+      nativeWorkerVerified,
+      supportedOperations: [
+        "system.resources",
+        "media.frame_codec",
+        ...(sandboxVerified ? ["sandbox.fs_jail", "sandbox.process_supervision"] : []),
+        ...(nativeWorkerVerified ? ["worker.handshake", "worker.heartbeat"] : []),
+      ],
+      unsupportedOperations: [
+        ...(!sandboxVerified ? ["sandbox.compiled_binary_unavailable"] : []),
+        "audio.physical_capture",
+        "audio.physical_playback",
+        "perception.screen_capture",
+        "os.global_hotkeys",
+      ],
+      limitations: [
+        "GPU utilization/VRAM intentionally omitted (no verified native GPU provider).",
+        ...(!sandboxVerified
+          ? ["Rust sandbox_core binary not compiled on host (rustc/cargo/MSVC unavailable)."]
+          : []),
+      ],
+    };
+  }
+}

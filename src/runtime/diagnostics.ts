@@ -168,6 +168,16 @@ export async function runDiagnostics(
     });
   }
 
+  const nativeCaps = app.native.capabilities();
+  checks.push({
+    name: "native_worker",
+    status: nativeCaps.sandboxVerified ? "ok" : "warn",
+    detail: `state=${nativeCaps.workerState} os=${nativeCaps.os}/${nativeCaps.arch} sandboxVerified=${nativeCaps.sandboxVerified} nativeWorkerVerified=${nativeCaps.nativeWorkerVerified}`,
+    ...(nativeCaps.sandboxVerified
+      ? {}
+      : { remediation: "Install Rust (rustup) + MSVC Build Tools and run: npm run build:sandbox" }),
+  });
+
   const credentialBackendAvailable = await app.credentials.backendAvailable();
   checks.push({
     name: "credential_backend",

@@ -285,7 +285,7 @@ impl ThreatDetector {
     ) {
         let lower = command.to_lowercase();
         for pattern in patterns {
-            if pattern.is_match(&lower) {
+            if pattern.is_match(command) || pattern.is_match(&lower) {
                 findings.push(ThreatFinding {
                     class: class.clone(),
                     severity,
@@ -370,9 +370,9 @@ impl ThreatDetector {
         if action == "delete_file" {
             let lower_path = path.to_lowercase();
             let critical_paths = [
-                ".git", "package.json", "Cargo.toml", "pyproject.toml",
-                "requirements.txt", "Dockerfile", "docker-compose",
-                ".env", "Makefile",
+                ".git", "package.json", "cargo.toml", "pyproject.toml",
+                "requirements.txt", "dockerfile", "docker-compose",
+                ".env", "makefile",
             ];
 
             for critical in &critical_paths {

@@ -307,9 +307,12 @@ impl PolicyEngine {
             return PolicyDecision::Denied("Path is empty after trimming.".into());
         }
 
-        // Check for path traversal components
+        // Check for path traversal segments (allow legitimate filenames like a..b.txt)
         let lower = trimmed.to_lowercase();
-        if lower.contains("..") || lower.contains("%2e%2e") {
+        let has_parent_segment = lower
+            .split(|c| c == '/' || c == '\\')
+            .any(|seg| seg == "..");
+        if has_parent_segment || lower.contains("%2e%2e") {
             return PolicyDecision::Denied(
                 "Path traversal detected ('..' component in path).".into()
             );

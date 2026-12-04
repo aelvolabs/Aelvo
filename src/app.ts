@@ -36,6 +36,7 @@ import { NotificationService } from "./autonomy/notifications.js";
 import { ObjectiveManager } from "./autonomy/objectives.js";
 import { AutonomousSchedulerRuntime } from "./autonomy/scheduler-runtime.js";
 import { EventTriggerEngine, ProactiveAdvisor } from "./autonomy/triggers.js";
+import { NativeWorkerBridge } from "./native/bridge.js";
 import { MemoryEngine } from "./memory/memory-engine.js";
 import { MemoryService } from "./memory/service.js";
 import { TaskService } from "./tasks/service.js";
@@ -125,6 +126,7 @@ export class AelvoApplication {
   readonly notifications: NotificationService;
   readonly proactive: ProactiveAdvisor;
   readonly autonomy: AutonomousSchedulerRuntime;
+  readonly native: NativeWorkerBridge;
 
   get providerCredentialSource(): ProviderCredentialSource {
     return this._providerCredentialSource;
@@ -311,7 +313,7 @@ export class AelvoApplication {
       },
       invalidateLiveSessions: (reason) => this.live.invalidateAll(reason),
       invalidateToolCache: () => this.executor.invalidateCache() + this.networkClient.invalidateCache(),
-      abortNativeProcesses: () => this.sandbox.abortAll(),
+      abortNativeProcesses: () => this.sandbox.abortAll() + this.native.abortAll(),
       abortNetworkRequests: () => this.networkClient.abortAll("Emergency stop activated"),
       publishEvent: (event) => this.events.publish(event),
     });
@@ -349,6 +351,12 @@ export class AelvoApplication {
       events: this.events,
       logger: this.logger,
       memoryEngine: this.memoryEngine,
+    });
+    this.native = new NativeWorkerBridge({
+      sandbox: this.sandbox,
+      policy: this.policy,
+      events: this.events,
+      logger: this.logger,
     });
     this.health = new HealthMonitor();
     this.health.register("storage", () => {
@@ -582,6 +590,10 @@ export class AelvoApplication {
       mcp: this.mcp.status(),
       mcpServers: this.mcp.serverRegistry?.listServers() ?? [],
       sandbox: this.sandbox.status(),
+      native: {
+        capabilities: this.native.capabilities(),
+        resources: this.native.observeSystemResources(),
+      },
       network: {
         allowNetwork: this.policy.isNetworkEnabled(),
         allowPlainHttp: this.policy.getNetworkRules().allowPlainHttp === true,
@@ -610,6 +622,7 @@ export class AelvoApplication {
   }
 
   close(): void {
+    void this.native.stop();
     this.autonomy.stop();
     this.live.close();
     void this.intelligence.close();

@@ -263,8 +263,15 @@ fn handle_request(req: &Request) -> Result<RunResult, String> {
     let policy = policy::PolicyEngine::new();
     let threat_detector = threat_detection::ThreatDetector::new();
 
-    let workspace_intel = workspace_intelligence::WorkspaceIntelligence::new(&req.workspace_root)
+    let mut workspace_intel = workspace_intelligence::WorkspaceIntelligence::new(&req.workspace_root)
         .map_err(|e| format!("Workspace intelligence init failed: {}", e))?;
+    for approved in &req.approved_directories {
+        let _ = workspace_intel.add_zone(
+            "approved_dir",
+            approved,
+            workspace_intelligence::ZoneAccess::ReadWrite,
+        );
+    }
 
     let mut checkpoint_mgr = req
         .state_dir

@@ -1235,16 +1235,18 @@ pub fn search_code(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
             continue;
         }
 
-        let full_path = jail.workspace_root().join(rel_path);
-        // Skip files larger than MAX_SEARCH_FILE_SIZE to prevent memory exhaustion
-        if let Ok(meta) = fs::metadata(&full_path) {
+        let Ok(mut file) = jail.open_verified_read(rel_path) else {
+            continue;
+        };
+        if let Ok(meta) = file.metadata() {
             if meta.len() > MAX_SEARCH_FILE_SIZE {
                 continue;
             }
         }
-        let Ok(content) = fs::read_to_string(&full_path) else {
+        let mut content = String::new();
+        if std::io::Read::read_to_string(&mut file, &mut content).is_err() {
             continue;
-        };
+        }
 
         for (line_no, line) in content.lines().enumerate() {
             if matches.len() >= max_matches {
