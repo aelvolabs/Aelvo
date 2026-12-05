@@ -38,7 +38,10 @@ import { AutonomousSchedulerRuntime } from "./autonomy/scheduler-runtime.js";
 import { EventTriggerEngine, ProactiveAdvisor } from "./autonomy/triggers.js";
 import { NativeAudioController } from "./native/audio-controller.js";
 import { NativeOsService } from "./native/os-service.js";
+import { IsolatedBrowserRuntime, resolveInstalledBrowserBinary } from "./perception/browser-runtime.js";
+import { PerceptionEngine } from "./perception/engine.js";
 import { createOsTools } from "./tools/os/tools.js";
+import { createPerceptionTools } from "./tools/perception/tools.js";
 import {
   createStdioWorkerTransport,
   NativeWorkerBridge,
@@ -137,6 +140,8 @@ export class AelvoApplication {
   readonly native: NativeWorkerBridge;
   readonly audio: NativeAudioController;
   readonly os: NativeOsService;
+  readonly browser: IsolatedBrowserRuntime;
+  readonly perception: PerceptionEngine;
   readonly voice: VoiceSessionController;
 
   get providerCredentialSource(): ProviderCredentialSource {
@@ -375,6 +380,14 @@ export class AelvoApplication {
     });
     this.audio = new NativeAudioController(this.native);
     this.os = new NativeOsService(this.native);
+    this.browser = new IsolatedBrowserRuntime({
+      allowNetwork: this.policy.isNetworkEnabled(),
+      allowLoopback: false,
+    });
+    this.perception = new PerceptionEngine({
+      native: this.native,
+      browser: this.browser,
+    });
     this.voice = new VoiceSessionController({
       live: this.live,
       audio: this.audio,
@@ -387,6 +400,16 @@ export class AelvoApplication {
       os: this.os,
       native: this.native,
       isAvailable: () => process.platform === "win32" && Boolean(workerBin),
+    })) {
+      this.registry.register(tool);
+    }
+    const browserBin = resolveInstalledBrowserBinary();
+    for (const tool of createPerceptionTools({
+      native: this.native,
+      perception: this.perception,
+      browser: this.browser,
+      isNativeAvailable: () => process.platform === "win32" && Boolean(workerBin),
+      isBrowserAvailable: () => Boolean(browserBin),
     })) {
       this.registry.register(tool);
     }
@@ -668,6 +691,7 @@ export class AelvoApplication {
 
   close(): void {
     void this.voice.stop("app_close");
+    void this.browser.close();
     void this.audio.stopAll();
     void this.native.stop();
     this.autonomy.stop();

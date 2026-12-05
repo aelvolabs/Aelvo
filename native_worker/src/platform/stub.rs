@@ -1,5 +1,6 @@
 use super::{
-    ClipboardSnapshot, DiscoveredApp, DisplayInfo, ExtendedOsResources, RunningApp, WindowInfo,
+    AccessibleElementInfo, ClipboardSnapshot, DiscoveredApp, DisplayInfo, ExtendedOsResources,
+    RunningApp, WindowInfo,
 };
 use serde_json::Value;
 use std::io;
@@ -13,11 +14,19 @@ pub fn list_running_applications() -> Result<Vec<RunningApp>, String> {
     Err("Running application enumeration is not verified on this non-Windows platform".to_string())
 }
 
-pub fn launch_application(_target: &str, _args: &[String]) -> Result<Value, String> {
+pub fn launch_application(
+    _target: &str,
+    _args: &[String],
+    _expected_executable: Option<&str>,
+) -> Result<Value, String> {
     Err("Application launch is not verified on this non-Windows platform".to_string())
 }
 
-pub fn close_application(_pid: u32, _force: bool) -> Result<Value, String> {
+pub fn close_application(
+    _pid: u32,
+    _expected_start_time_100ns: Option<u64>,
+    _force: bool,
+) -> Result<Value, String> {
     Err("Application closure is not verified on this non-Windows platform".to_string())
 }
 
@@ -64,6 +73,39 @@ pub fn observe_extended_resources() -> ExtendedOsResources {
         disk_available_bytes: None,
         display_count: 0,
     }
+}
+
+pub fn capture_screen(
+    _hwnd: Option<u64>,
+    _region: Option<(i32, i32, i32, i32)>,
+) -> Result<Value, String> {
+    Err("Screen capture is not verified on this non-Windows platform".to_string())
+}
+
+pub fn inspect_accessibility_tree(
+    _hwnd: u64,
+    _max_depth: usize,
+    _max_nodes: usize,
+) -> Result<Vec<AccessibleElementInfo>, String> {
+    Err("Accessibility tree inspection is not verified on this non-Windows platform".to_string())
+}
+
+pub fn invoke_accessible_element(
+    _hwnd: u64,
+    _action: &str,
+    _value: Option<&str>,
+) -> Result<Value, String> {
+    Err("Accessibility invocation is not verified on this non-Windows platform".to_string())
+}
+
+pub fn send_scoped_input(
+    _expected_hwnd: u64,
+    _action: &str,
+    _x: Option<i32>,
+    _y: Option<i32>,
+    _text: Option<&str>,
+) -> Result<Value, String> {
+    Err("Scoped input is not verified on this non-Windows platform".to_string())
 }
 
 pub struct HotkeyManager;

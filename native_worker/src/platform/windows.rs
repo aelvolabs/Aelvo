@@ -1,6 +1,6 @@
 use super::{
-    ClipboardSnapshot, DiscoveredApp, DisplayBounds, DisplayInfo, ExtendedOsResources, RunningApp,
-    WindowInfo,
+    AccessibleElementInfo, ClipboardSnapshot, DiscoveredApp, DisplayBounds, DisplayInfo,
+    ExtendedOsResources, RunningApp, WindowInfo,
 };
 use crate::protocol::{NativeEvent, PROTOCOL_VERSION};
 use serde_json::{json, Value};
@@ -21,7 +21,25 @@ type Hmonitor = isize;
 type Hkey = isize;
 
 const MAX_ENUM_ENTRIES: usize = 2000;
+const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const WM_CLOSE: u32 = 0x0010;
+const WM_SETTEXT: u32 = 0x000C;
+const BM_CLICK: u32 = 0x00F5;
+const GWL_STYLE: i32 = -16;
+const ES_PASSWORD: i32 = 0x0020;
+const SRCCOPY: u32 = 0x00CC_0020;
+const BI_RGB: u32 = 0;
+const DIB_RGB_COLORS: u32 = 0;
+const INPUT_MOUSE: u32 = 0;
+const INPUT_KEYBOARD: u32 = 1;
+const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+const MOUSEEVENTF_MOVE: u32 = 0x0001;
+const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
+const KEYEVENTF_UNICODE: u32 = 0x0004;
+const KEYEVENTF_KEYUP: u32 = 0x0002;
+const SM_CXSCREEN: i32 = 0;
+const SM_CYSCREEN: i32 = 1;
 const WM_HOTKEY: u32 = 0x0312;
 const WM_QUIT: u32 = 0x0012;
 const SW_MINIMIZE: i32 = 6;
@@ -103,8 +121,107 @@ struct Msg {
     pt: Point,
 }
 
+#[repr(C)]
+struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[repr(C)]
+struct BitmapInfo {
+    bmi_header: BitmapInfoHeader,
+    bmi_colors: [u32; 1],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MouseInput {
+    dx: i32,
+    dy: i32,
+    mouse_data: u32,
+    dw_flags: u32,
+    time: u32,
+    dw_extra_info: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KeybdInput {
+    w_vk: u16,
+    w_scan: u16,
+    dw_flags: u32,
+    time: u32,
+    dw_extra_info: usize,
+}
+
+#[repr(C)]
+union InputUnion {
+    mi: MouseInput,
+    ki: KeybdInput,
+}
+
+#[repr(C)]
+struct Input {
+    r#type: u32,
+    u: InputUnion,
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateCompatibleDC(hdc: isize) -> isize;
+    fn DeleteDC(hdc: isize) -> i32;
+    fn CreateCompatibleBitmap(hdc: isize, cx: i32, cy: i32) -> isize;
+    fn SelectObject(hdc: isize, h: isize) -> isize;
+    fn DeleteObject(ho: isize) -> i32;
+    fn BitBlt(
+        hdc: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        hdc_src: isize,
+        x1: i32,
+        y1: i32,
+        rop: u32,
+    ) -> i32;
+    fn GetDIBits(
+        hdc: isize,
+        hbm: isize,
+        start: u32,
+        c_lines: u32,
+        lpv_bits: *mut u8,
+        lpbmi: *mut BitmapInfo,
+        usage: u32,
+    ) -> i32;
+}
+
 #[link(name = "user32")]
 extern "system" {
+    fn GetDC(hwnd: Hwnd) -> isize;
+    fn ReleaseDC(hwnd: Hwnd, hdc: isize) -> i32;
+    fn PrintWindow(hwnd: Hwnd, hdc_blt: isize, n_flags: u32) -> i32;
+    fn EnumChildWindows(
+        hwnd_parent: Hwnd,
+        lp_enum_func: unsafe extern "system" fn(Hwnd, isize) -> i32,
+        l_param: isize,
+    ) -> i32;
+    fn GetClassNameW(hwnd: Hwnd, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+    fn GetWindowLongW(hwnd: Hwnd, n_index: i32) -> i32;
+    fn IsWindowEnabled(hwnd: Hwnd) -> i32;
+    fn GetParent(hwnd: Hwnd) -> Hwnd;
+    fn GetFocus() -> Hwnd;
+    fn SendMessageW(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> isize;
+    fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
+    fn GetSystemMetrics(n_index: i32) -> i32;
     fn EnumWindows(
         lp_enum_func: unsafe extern "system" fn(Hwnd, isize) -> i32,
         l_param: isize,
@@ -648,10 +765,29 @@ fn is_forbidden_shell_target(target: &str) -> bool {
             | "wscript.exe"
             | "cscript"
             | "cscript.exe"
+            | "mshta"
+            | "mshta.exe"
+            | "rundll32"
+            | "rundll32.exe"
+            | "regsvr32"
+            | "regsvr32.exe"
+            | "certutil"
+            | "certutil.exe"
     )
 }
 
-pub fn launch_application(target: &str, args: &[String]) -> Result<Value, String> {
+fn is_allowed_inbox_app(target: &str) -> bool {
+    matches!(
+        target.to_lowercase().as_str(),
+        "notepad.exe" | "calc.exe" | "mspaint.exe" | "explorer.exe"
+    )
+}
+
+pub fn launch_application(
+    target: &str,
+    args: &[String],
+    expected_executable: Option<&str>,
+) -> Result<Value, String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return Err("Empty launch target".to_string());
@@ -659,6 +795,21 @@ pub fn launch_application(target: &str, args: &[String]) -> Result<Value, String
     if is_forbidden_shell_target(trimmed) {
         return Err(format!(
             "Shell/interpreter launch '{}' is denied by OS policy",
+            trimmed
+        ));
+    }
+    if let Some(expected) = expected_executable {
+        if !trimmed.eq_ignore_ascii_case(expected.trim()) {
+            return Err(format!(
+                "Executable mismatch: expected '{}', got '{}'",
+                expected, trimmed
+            ));
+        }
+    }
+    let target_path = Path::new(trimmed);
+    if !is_allowed_inbox_app(trimmed) && (!target_path.is_absolute() || !target_path.exists()) {
+        return Err(format!(
+            "Launch target '{}' must be a verified absolute path or inbox application",
             trimmed
         ));
     }
@@ -724,17 +875,40 @@ pub fn open_target(target: &str) -> Result<Value, String> {
     Ok(json!({ "opened": true, "target": trimmed }))
 }
 
-pub fn close_application(pid: u32, force: bool) -> Result<Value, String> {
+pub fn close_application(
+    pid: u32,
+    expected_start_time_100ns: Option<u64>,
+    force: bool,
+) -> Result<Value, String> {
     if pid <= 4 || pid == std::process::id() {
         return Err(format!("Refusing to close protected PID {}", pid));
     }
     let running = list_running_applications().unwrap_or_default();
     if let Some(proc_info) = running.iter().find(|p| p.pid == pid) {
+        if let Some(expected_st) = expected_start_time_100ns {
+            if proc_info.start_time_100ns != expected_st {
+                return Err(format!(
+                    "PID {} start-time mismatch (possible PID reuse)",
+                    pid
+                ));
+            }
+        }
         let lower = proc_info.name.to_lowercase();
-        if matches!(
+        let is_core_protected = matches!(
             lower.as_str(),
-            "csrss.exe" | "lsass.exe" | "wininit.exe" | "services.exe" | "smss.exe" | "svchost.exe"
-        ) {
+            "csrss.exe"
+                | "lsass.exe"
+                | "wininit.exe"
+                | "services.exe"
+                | "smss.exe"
+                | "svchost.exe"
+                | "winlogon.exe"
+                | "dwm.exe"
+                | "fontdrvhost.exe"
+                | "audiodg.exe"
+                | "spoolsv.exe"
+        );
+        if is_core_protected || (force && lower == "explorer.exe") {
             return Err(format!(
                 "Refusing to close protected system process '{}'",
                 proc_info.name
@@ -1228,5 +1402,508 @@ impl HotkeyManager {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = if chunk.len() > 1 {
+            chunk[1] as usize
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            chunk[2] as usize
+        } else {
+            0
+        };
+        out.push(CHARS[b0 >> 2] as char);
+        out.push(CHARS[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        out.push(if chunk.len() > 1 {
+            CHARS[((b1 & 0x0f) << 2) | (b2 >> 6)] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            CHARS[b2 & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub fn capture_screen(
+    hwnd_opt: Option<u64>,
+    region_opt: Option<(i32, i32, i32, i32)>,
+) -> Result<Value, String> {
+    let (src_hwnd, src_x, src_y, width, height, target_type) = if let Some(hwnd_u64) = hwnd_opt {
+        let hwnd = hwnd_u64 as Hwnd;
+        if unsafe { IsWindow(hwnd) } == 0 {
+            return Err(format!("Stale or invalid window handle {}", hwnd_u64));
+        }
+        let mut r = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe { GetWindowRect(hwnd, &mut r) };
+        let w = (r.right - r.left).max(1);
+        let h = (r.bottom - r.top).max(1);
+        (hwnd, r.left, r.top, w, h, "window")
+    } else if let Some((x, y, w, h)) = region_opt {
+        if w <= 0 || h <= 0 {
+            return Err("Invalid capture region dimensions".to_string());
+        }
+        (0, x, y, w, h, "region")
+    } else {
+        return Err("Explicit hwnd or region is required for capture_screen".to_string());
+    };
+
+    // Cap dimensions so raw 24-bit BMP never exceeds MAX_IMAGE_BYTES (4 MiB)
+    let row_stride = (width as usize * 3).div_ceil(4) * 4;
+    let pixel_bytes = row_stride.saturating_mul(height as usize);
+    if pixel_bytes + 54 > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "Capture dimensions {}x{} ({} bytes) exceed max {} bytes",
+            width,
+            height,
+            pixel_bytes + 54,
+            MAX_IMAGE_BYTES
+        ));
+    }
+
+    let hdc_screen = unsafe { GetDC(0) };
+    if hdc_screen == 0 {
+        return Err("GetDC(0) failed".to_string());
+    }
+    let hdc_mem = unsafe { CreateCompatibleDC(hdc_screen) };
+    let hbm = unsafe { CreateCompatibleBitmap(hdc_screen, width, height) };
+    if hdc_mem == 0 || hbm == 0 {
+        if hbm != 0 {
+            unsafe { DeleteObject(hbm) };
+        }
+        if hdc_mem != 0 {
+            unsafe { DeleteDC(hdc_mem) };
+        }
+        unsafe { ReleaseDC(0, hdc_screen) };
+        return Err("CreateCompatibleDC/Bitmap failed".to_string());
+    }
+
+    let old = unsafe { SelectObject(hdc_mem, hbm) };
+    let captured_ok = if src_hwnd != 0 {
+        // Prefer PrintWindow (PW_RENDERFULLCONTENT = 2) for window-scoped capture, fallback to BitBlt
+        let pw = unsafe { PrintWindow(src_hwnd, hdc_mem, 2) };
+        if pw != 0 {
+            true
+        } else {
+            unsafe {
+                BitBlt(
+                    hdc_mem, 0, 0, width, height, hdc_screen, src_x, src_y, SRCCOPY,
+                ) != 0
+            }
+        }
+    } else {
+        unsafe {
+            BitBlt(
+                hdc_mem, 0, 0, width, height, hdc_screen, src_x, src_y, SRCCOPY,
+            ) != 0
+        }
+    };
+
+    let mut bmi = BitmapInfo {
+        bmi_header: BitmapInfoHeader {
+            bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+            bi_width: width,
+            bi_height: height, // bottom-up standard BMP
+            bi_planes: 1,
+            bi_bit_count: 24,
+            bi_compression: BI_RGB,
+            bi_size_image: pixel_bytes as u32,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        },
+        bmi_colors: [0],
+    };
+
+    unsafe { SelectObject(hdc_mem, old) };
+    let mut pixels = vec![0u8; pixel_bytes];
+    let lines = if captured_ok {
+        unsafe {
+            GetDIBits(
+                hdc_mem,
+                hbm,
+                0,
+                height as u32,
+                pixels.as_mut_ptr(),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        }
+    } else {
+        0
+    };
+
+    unsafe {
+        DeleteObject(hbm);
+        DeleteDC(hdc_mem);
+        ReleaseDC(0, hdc_screen);
+    }
+
+    if !captured_ok || lines == 0 {
+        return Err("Screen capture failed (BitBlt/PrintWindow/GetDIBits returned 0)".to_string());
+    }
+
+    let file_size = (54 + pixel_bytes) as u32;
+    let mut bmp = Vec::with_capacity(file_size as usize);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+    bmp.extend_from_slice(&(bmi.bmi_header.bi_size).to_le_bytes());
+    bmp.extend_from_slice(&width.to_le_bytes());
+    bmp.extend_from_slice(&height.to_le_bytes());
+    bmp.extend_from_slice(&1u16.to_le_bytes());
+    bmp.extend_from_slice(&24u16.to_le_bytes());
+    bmp.extend_from_slice(&BI_RGB.to_le_bytes());
+    bmp.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    bmp.extend_from_slice(&0i32.to_le_bytes());
+    bmp.extend_from_slice(&0i32.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&pixels);
+
+    Ok(json!({
+        "targetType": target_type,
+        "hwnd": hwnd_opt,
+        "bounds": { "x": src_x, "y": src_y, "width": width, "height": height },
+        "mimeType": "image/bmp",
+        "byteLength": bmp.len(),
+        "dataBase64": encode_base64(&bmp),
+    }))
+}
+
+fn infer_role_from_class(class_name: &str) -> (&'static str, Vec<String>) {
+    let lower = class_name.to_lowercase();
+    if lower.contains("button") {
+        ("button", vec!["invoke".to_string(), "focus".to_string()])
+    } else if lower.contains("edit") || lower.contains("richedit") {
+        (
+            "textbox",
+            vec!["set_value".to_string(), "focus".to_string()],
+        )
+    } else if lower.contains("combobox") {
+        ("combobox", vec!["focus".to_string(), "expand".to_string()])
+    } else if lower.contains("listbox") || lower.contains("listview") {
+        ("list", vec!["focus".to_string()])
+    } else if lower.contains("treeview") {
+        ("tree", vec!["focus".to_string()])
+    } else if lower.contains("static") {
+        ("text", vec![])
+    } else if lower.contains("scrollbar") {
+        ("scrollbar", vec![])
+    } else {
+        ("pane", vec!["focus".to_string()])
+    }
+}
+
+struct A11yEnumCtx {
+    root_hwnd: Hwnd,
+    max_nodes: usize,
+    focus_hwnd: Hwnd,
+    out: Vec<AccessibleElementInfo>,
+}
+
+unsafe extern "system" fn enum_child_a11y_cb(hwnd: Hwnd, l_param: isize) -> i32 {
+    let ctx = &mut *(l_param as *mut A11yEnumCtx);
+    if ctx.out.len() >= ctx.max_nodes {
+        return 0;
+    }
+    let mut cls_buf = [0u16; 128];
+    let cls_len = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+    let class_name = if cls_len > 0 {
+        from_wide_slice(&cls_buf[..cls_len as usize])
+    } else {
+        "Unknown".to_string()
+    };
+    let style = GetWindowLongW(hwnd, GWL_STYLE);
+    let (role, actions) = infer_role_from_class(&class_name);
+    let is_sensitive = role == "textbox" && (style & ES_PASSWORD) != 0;
+
+    let mut text_buf = [0u16; 256];
+    let txt_len = GetWindowTextW(hwnd, text_buf.as_mut_ptr(), text_buf.len() as i32);
+    let raw_text = if txt_len > 0 {
+        from_wide_slice(&text_buf[..txt_len as usize])
+    } else {
+        String::new()
+    };
+
+    let mut r = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    GetWindowRect(hwnd, &mut r);
+    let parent = GetParent(hwnd);
+    let parent_id = if parent == 0 || parent == ctx.root_hwnd {
+        Some(format!("hwnd:{}", ctx.root_hwnd as u64))
+    } else {
+        Some(format!("hwnd:{}", parent as u64))
+    };
+
+    ctx.out.push(AccessibleElementInfo {
+        id: format!("hwnd:{}", hwnd as u64),
+        parent_id,
+        hwnd: hwnd as u64,
+        class_name,
+        role: role.to_string(),
+        name: if is_sensitive {
+            "[REDACTED_PASSWORD_FIELD]".to_string()
+        } else {
+            raw_text.clone()
+        },
+        value: if is_sensitive || role != "textbox" {
+            None
+        } else {
+            Some(raw_text)
+        },
+        is_sensitive,
+        enabled: IsWindowEnabled(hwnd) != 0,
+        visible: IsWindowVisible(hwnd) != 0,
+        focused: hwnd == ctx.focus_hwnd,
+        bounds: DisplayBounds {
+            x: r.left,
+            y: r.top,
+            width: r.right - r.left,
+            height: r.bottom - r.top,
+        },
+        supported_actions: if is_sensitive { vec![] } else { actions },
+    });
+    1
+}
+
+pub fn inspect_accessibility_tree(
+    hwnd_u64: u64,
+    _max_depth: usize,
+    max_nodes: usize,
+) -> Result<Vec<AccessibleElementInfo>, String> {
+    let hwnd = hwnd_u64 as Hwnd;
+    if unsafe { IsWindow(hwnd) } == 0 {
+        return Err(format!("Stale or invalid window handle {}", hwnd_u64));
+    }
+    let mut r = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe { GetWindowRect(hwnd, &mut r) };
+    let mut title_buf = [0u16; 256];
+    let t_len = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+    let title = if t_len > 0 {
+        from_wide_slice(&title_buf[..t_len as usize])
+    } else {
+        String::new()
+    };
+
+    let root = AccessibleElementInfo {
+        id: format!("hwnd:{}", hwnd_u64),
+        parent_id: None,
+        hwnd: hwnd_u64,
+        class_name: "Window".to_string(),
+        role: "window".to_string(),
+        name: title,
+        value: None,
+        is_sensitive: false,
+        enabled: unsafe { IsWindowEnabled(hwnd) != 0 },
+        visible: unsafe { IsWindowVisible(hwnd) != 0 },
+        focused: unsafe { GetForegroundWindow() == hwnd },
+        bounds: DisplayBounds {
+            x: r.left,
+            y: r.top,
+            width: r.right - r.left,
+            height: r.bottom - r.top,
+        },
+        supported_actions: vec!["focus".to_string()],
+    };
+
+    let mut ctx = A11yEnumCtx {
+        root_hwnd: hwnd,
+        max_nodes: max_nodes.clamp(1, 500),
+        focus_hwnd: unsafe { GetFocus() },
+        out: vec![root],
+    };
+    unsafe {
+        EnumChildWindows(
+            hwnd,
+            enum_child_a11y_cb,
+            (&mut ctx as *mut A11yEnumCtx) as isize,
+        );
+    }
+    Ok(ctx.out)
+}
+
+pub fn invoke_accessible_element(
+    hwnd_u64: u64,
+    action: &str,
+    value: Option<&str>,
+) -> Result<Value, String> {
+    let hwnd = hwnd_u64 as Hwnd;
+    if unsafe { IsWindow(hwnd) } == 0 {
+        return Err(format!("Stale or invalid element handle {}", hwnd_u64));
+    }
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
+    if (style & ES_PASSWORD) != 0 {
+        return Err("Refusing accessibility interaction on password input control".to_string());
+    }
+    match action {
+        "invoke" => {
+            unsafe { SendMessageW(hwnd, BM_CLICK, 0, 0) };
+            Ok(json!({ "invoked": true, "hwnd": hwnd_u64, "action": "invoke" }))
+        }
+        "focus" => {
+            let ok = unsafe { SetForegroundWindow(hwnd) != 0 };
+            Ok(json!({ "focused": ok, "hwnd": hwnd_u64, "action": "focus" }))
+        }
+        "set_value" => {
+            let text = value.ok_or_else(|| "set_value requires value".to_string())?;
+            let wide = to_wide_null(text);
+            let res = unsafe { SendMessageW(hwnd, WM_SETTEXT, 0, wide.as_ptr() as isize) };
+            Ok(json!({ "set": res != 0, "hwnd": hwnd_u64, "action": "set_value" }))
+        }
+        other => Err(format!("Unsupported accessibility action '{}'", other)),
+    }
+}
+
+pub fn send_scoped_input(
+    expected_hwnd_u64: u64,
+    action: &str,
+    x_opt: Option<i32>,
+    y_opt: Option<i32>,
+    text_opt: Option<&str>,
+) -> Result<Value, String> {
+    let expected_hwnd = expected_hwnd_u64 as Hwnd;
+    if unsafe { IsWindow(expected_hwnd) } == 0 {
+        return Err(format!("Stale target window handle {}", expected_hwnd_u64));
+    }
+    if unsafe { GetForegroundWindow() } != expected_hwnd {
+        return Err("Target window is not foreground; refusing blind input injection".to_string());
+    }
+    let mut r = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    unsafe { GetWindowRect(expected_hwnd, &mut r) };
+
+    match action {
+        "click" => {
+            let x = x_opt.ok_or_else(|| "click requires x coordinate".to_string())?;
+            let y = y_opt.ok_or_else(|| "click requires y coordinate".to_string())?;
+            if x < r.left || x > r.right || y < r.top || y > r.bottom {
+                return Err(format!(
+                    "Click coordinate ({}, {}) is outside target window bounds",
+                    x, y
+                ));
+            }
+            let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1);
+            let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1);
+            let abs_x = ((x as i64) * 65535 / (sw as i64)) as i32;
+            let abs_y = ((y as i64) * 65535 / (sh as i64)) as i32;
+            let inputs = [
+                Input {
+                    r#type: INPUT_MOUSE,
+                    u: InputUnion {
+                        mi: MouseInput {
+                            dx: abs_x,
+                            dy: abs_y,
+                            mouse_data: 0,
+                            dw_flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                            time: 0,
+                            dw_extra_info: 0,
+                        },
+                    },
+                },
+                Input {
+                    r#type: INPUT_MOUSE,
+                    u: InputUnion {
+                        mi: MouseInput {
+                            dx: abs_x,
+                            dy: abs_y,
+                            mouse_data: 0,
+                            dw_flags: MOUSEEVENTF_LEFTDOWN,
+                            time: 0,
+                            dw_extra_info: 0,
+                        },
+                    },
+                },
+                Input {
+                    r#type: INPUT_MOUSE,
+                    u: InputUnion {
+                        mi: MouseInput {
+                            dx: abs_x,
+                            dy: abs_y,
+                            mouse_data: 0,
+                            dw_flags: MOUSEEVENTF_LEFTUP,
+                            time: 0,
+                            dw_extra_info: 0,
+                        },
+                    },
+                },
+            ];
+            let sent =
+                unsafe { SendInput(3, inputs.as_ptr(), std::mem::size_of::<Input>() as i32) };
+            Ok(json!({ "clicked": sent == 3, "x": x, "y": y, "hwnd": expected_hwnd_u64 }))
+        }
+        "type_text" => {
+            let text = text_opt.ok_or_else(|| "type_text requires text".to_string())?;
+            if text.len() > 1024 {
+                return Err("Scoped type_text exceeds 1024 byte limit".to_string());
+            }
+            let mut inputs = Vec::with_capacity(text.len() * 2);
+            for ch in text.encode_utf16() {
+                inputs.push(Input {
+                    r#type: INPUT_KEYBOARD,
+                    u: InputUnion {
+                        ki: KeybdInput {
+                            w_vk: 0,
+                            w_scan: ch,
+                            dw_flags: KEYEVENTF_UNICODE,
+                            time: 0,
+                            dw_extra_info: 0,
+                        },
+                    },
+                });
+                inputs.push(Input {
+                    r#type: INPUT_KEYBOARD,
+                    u: InputUnion {
+                        ki: KeybdInput {
+                            w_vk: 0,
+                            w_scan: ch,
+                            dw_flags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                            time: 0,
+                            dw_extra_info: 0,
+                        },
+                    },
+                });
+            }
+            let sent = unsafe {
+                SendInput(
+                    inputs.len() as u32,
+                    inputs.as_ptr(),
+                    std::mem::size_of::<Input>() as i32,
+                )
+            };
+            Ok(json!({ "typed": sent as usize == inputs.len(), "hwnd": expected_hwnd_u64 }))
+        }
+        other => Err(format!("Unsupported scoped input action '{}'", other)),
     }
 }

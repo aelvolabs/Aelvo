@@ -402,7 +402,11 @@ fn main() {
                             "os.notification_show",
                             "os.hotkey_register",
                             "os.hotkey_unregister",
-                            "os.hotkeys_list"
+                            "os.hotkeys_list",
+                            "perception.capture_screen",
+                            "perception.a11y_tree",
+                            "perception.a11y_invoke",
+                            "perception.scoped_input"
                         ],
                     }),
                 );
@@ -481,7 +485,11 @@ fn main() {
                             .collect()
                     })
                     .unwrap_or_default();
-                match platform::launch_application(target, &args) {
+                let expected_exe = req
+                    .payload
+                    .get("expectedExecutable")
+                    .and_then(|v| v.as_str());
+                match platform::launch_application(target, &args, expected_exe) {
                     Ok(res) => respond_ok(&stdout, req.request_id, current_generation, res),
                     Err(err) => respond_err(
                         &stdout,
@@ -494,12 +502,16 @@ fn main() {
             }
             "os.application_close" => {
                 let pid = req.payload.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let expected_start = req
+                    .payload
+                    .get("expectedStartTime100ns")
+                    .and_then(|v| v.as_u64());
                 let force = req
                     .payload
                     .get("force")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                match platform::close_application(pid, force) {
+                match platform::close_application(pid, expected_start, force) {
                     Ok(res) => respond_ok(&stdout, req.request_id, current_generation, res),
                     Err(err) => respond_err(
                         &stdout,
@@ -732,6 +744,115 @@ fn main() {
                     current_generation,
                     json!({ "hotkeys": list }),
                 );
+            }
+            "perception.capture_screen" => {
+                let hwnd = req.payload.get("hwnd").and_then(|v| v.as_u64());
+                let region = req.payload.get("region").and_then(|r| {
+                    Some((
+                        r.get("x")?.as_i64()? as i32,
+                        r.get("y")?.as_i64()? as i32,
+                        r.get("width")?.as_i64()? as i32,
+                        r.get("height")?.as_i64()? as i32,
+                    ))
+                });
+                match platform::capture_screen(hwnd, region) {
+                    Ok(res) => respond_ok(&stdout, req.request_id, current_generation, res),
+                    Err(err) => respond_err(
+                        &stdout,
+                        req.request_id,
+                        current_generation,
+                        "PERCEPTION_FAILED",
+                        err,
+                    ),
+                }
+            }
+            "perception.a11y_tree" => {
+                let hwnd = req
+                    .payload
+                    .get("hwnd")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let max_depth = req
+                    .payload
+                    .get("maxDepth")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(5) as usize;
+                let max_nodes = req
+                    .payload
+                    .get("maxNodes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(200) as usize;
+                match platform::inspect_accessibility_tree(hwnd, max_depth, max_nodes) {
+                    Ok(elements) => respond_ok(
+                        &stdout,
+                        req.request_id,
+                        current_generation,
+                        json!({ "elements": elements }),
+                    ),
+                    Err(err) => respond_err(
+                        &stdout,
+                        req.request_id,
+                        current_generation,
+                        "PERCEPTION_FAILED",
+                        err,
+                    ),
+                }
+            }
+            "perception.a11y_invoke" => {
+                let hwnd = req
+                    .payload
+                    .get("hwnd")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let action = req
+                    .payload
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let value = req.payload.get("value").and_then(|v| v.as_str());
+                match platform::invoke_accessible_element(hwnd, action, value) {
+                    Ok(res) => respond_ok(&stdout, req.request_id, current_generation, res),
+                    Err(err) => respond_err(
+                        &stdout,
+                        req.request_id,
+                        current_generation,
+                        "PERCEPTION_FAILED",
+                        err,
+                    ),
+                }
+            }
+            "perception.scoped_input" => {
+                let expected_hwnd = req
+                    .payload
+                    .get("expectedHwnd")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let action = req
+                    .payload
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let x = req
+                    .payload
+                    .get("x")
+                    .and_then(|v| v.as_i64())
+                    .map(|n| n as i32);
+                let y = req
+                    .payload
+                    .get("y")
+                    .and_then(|v| v.as_i64())
+                    .map(|n| n as i32);
+                let text = req.payload.get("text").and_then(|v| v.as_str());
+                match platform::send_scoped_input(expected_hwnd, action, x, y, text) {
+                    Ok(res) => respond_ok(&stdout, req.request_id, current_generation, res),
+                    Err(err) => respond_err(
+                        &stdout,
+                        req.request_id,
+                        current_generation,
+                        "PERCEPTION_FAILED",
+                        err,
+                    ),
+                }
             }
             "audio.devices" => match enumerate_devices() {
                 Ok(list) => respond_ok(
@@ -1065,12 +1186,19 @@ mod tests {
         let _ = windows.len();
         let ext = platform::observe_extended_resources();
         assert!(ext.display_count >= 1);
-        // Shell launch and protected PID termination must fail closed
-        assert!(platform::launch_application("cmd.exe", &[]).is_err());
-        assert!(platform::launch_application("powershell.exe", &[]).is_err());
-        assert!(platform::close_application(4, true).is_err());
-        assert!(platform::close_application(std::process::id(), true).is_err());
+        // Shell launch, relative hijack, and protected PID termination must fail closed
+        assert!(platform::launch_application("cmd.exe", &[], None).is_err());
+        assert!(platform::launch_application("powershell.exe", &[], None).is_err());
+        assert!(platform::launch_application("relative_hijack.exe", &[], None).is_err());
+        assert!(platform::close_application(4, None, true).is_err());
+        assert!(platform::close_application(std::process::id(), None, true).is_err());
         // Stale HWND must fail cleanly
         assert!(platform::manage_window(0xDEAD_BEEF, "focus", None).is_err());
+        assert!(platform::capture_screen(Some(0xDEAD_BEEF), None).is_err());
+        assert!(platform::inspect_accessibility_tree(0xDEAD_BEEF, 5, 50).is_err());
+        // Small region capture succeeds on interactive desktops or fails cleanly if desktop GDI is unavailable
+        if let Ok(cap) = platform::capture_screen(None, Some((0, 0, 32, 32))) {
+            assert_eq!(cap["mimeType"], "image/bmp");
+        }
     }
 }

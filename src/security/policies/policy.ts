@@ -58,6 +58,7 @@ export interface StoredPermissionGrant extends PermissionGrant {
 export interface PolicyOptions {
   paths: PathPolicy;
   allowProcessExec: boolean;
+  allowScreenCapture?: boolean;
   allowNetwork: boolean;
   networkRules?: NetworkPolicyRules;
   autonomy?: AutonomyLevel;
@@ -79,6 +80,7 @@ export const DEFAULT_AVAILABLE_CAPABILITIES: readonly Capability[] = [
   "app.control",
   "clipboard",
   "notification",
+  "screen",
   "network",
   "integration",
   "credentials",
@@ -89,7 +91,6 @@ export const DEFAULT_AVAILABLE_CAPABILITIES: readonly Capability[] = [
 ];
 
 export const FUTURE_UNAVAILABLE_CAPABILITIES: readonly Capability[] = [
-  "screen",
   "microphone",
 ];
 
@@ -435,6 +436,10 @@ export class PolicyService {
 
     if (request.capability === "network" && !this.options.allowNetwork) {
       return { ...base, verdict: "deny", reason: "Network tools are disabled by configuration" };
+    }
+
+    if (request.capability === "screen" && !this.options.allowScreenCapture) {
+      return { ...base, verdict: "deny", reason: "Screen capture is disabled by configuration" };
     }
 
     if (request.capability === "network") {

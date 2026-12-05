@@ -100,12 +100,20 @@ pub fn list_running_applications() -> Result<Vec<RunningApp>, String> {
     imp::list_running_applications()
 }
 
-pub fn launch_application(target: &str, args: &[String]) -> Result<serde_json::Value, String> {
-    imp::launch_application(target, args)
+pub fn launch_application(
+    target: &str,
+    args: &[String],
+    expected_executable: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    imp::launch_application(target, args, expected_executable)
 }
 
-pub fn close_application(pid: u32, force: bool) -> Result<serde_json::Value, String> {
-    imp::close_application(pid, force)
+pub fn close_application(
+    pid: u32,
+    expected_start_time_100ns: Option<u64>,
+    force: bool,
+) -> Result<serde_json::Value, String> {
+    imp::close_application(pid, expected_start_time_100ns, force)
 }
 
 pub fn open_target(target: &str) -> Result<serde_json::Value, String> {
@@ -142,6 +150,57 @@ pub fn show_notification(title: &str, body: &str) -> Result<serde_json::Value, S
 
 pub fn observe_extended_resources() -> ExtendedOsResources {
     imp::observe_extended_resources()
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessibleElementInfo {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub hwnd: u64,
+    pub class_name: String,
+    pub role: String,
+    pub name: String,
+    pub value: Option<String>,
+    pub is_sensitive: bool,
+    pub enabled: bool,
+    pub visible: bool,
+    pub focused: bool,
+    pub bounds: DisplayBounds,
+    pub supported_actions: Vec<String>,
+}
+
+pub fn capture_screen(
+    hwnd: Option<u64>,
+    region: Option<(i32, i32, i32, i32)>,
+) -> Result<serde_json::Value, String> {
+    imp::capture_screen(hwnd, region)
+}
+
+pub fn inspect_accessibility_tree(
+    hwnd: u64,
+    max_depth: usize,
+    max_nodes: usize,
+) -> Result<Vec<AccessibleElementInfo>, String> {
+    imp::inspect_accessibility_tree(hwnd, max_depth, max_nodes)
+}
+
+pub fn invoke_accessible_element(
+    hwnd: u64,
+    action: &str,
+    value: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    imp::invoke_accessible_element(hwnd, action, value)
+}
+
+pub fn send_scoped_input(
+    expected_hwnd: u64,
+    action: &str,
+    x: Option<i32>,
+    y: Option<i32>,
+    text: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    imp::send_scoped_input(expected_hwnd, action, x, y, text)
 }
 
 pub use imp::HotkeyManager;
