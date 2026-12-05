@@ -288,6 +288,10 @@ export class SdkLiveTransport implements LiveTransport {
           request.callbacks.onError(err instanceof Error ? err : new Error(String(err)));
         });
       },
+      interrupt(): void {
+        if (closed) return;
+        void session.interrupt().catch(() => {});
+      },
       close(): void {
         if (closed) return;
         closed = true;

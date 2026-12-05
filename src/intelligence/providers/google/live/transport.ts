@@ -29,6 +29,7 @@ export interface LiveTransportConnection {
   sendClientContent(params: LiveSendClientContentParameters): void;
   sendRealtimeInput(params: LiveSendRealtimeInputParameters): void;
   sendToolResponse(params: LiveSendToolResponseParameters): void;
+  interrupt?(): Promise<void> | void;
   close(): void;
 }
 

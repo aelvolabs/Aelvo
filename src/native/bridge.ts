@@ -15,6 +15,7 @@ import {
   MediaFrameDecoder,
   NATIVE_PROTOCOL_VERSION,
   NativeEventSchema,
+  type NativeEvent,
   NativeResponseSchema,
   type MediaFrame,
   type NativeCancel,
@@ -50,6 +51,9 @@ export function createStdioWorkerTransport(binaryPath: string): NativeWorkerTran
   const child = spawn(binaryPath, [], {
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
+  });
+  child.stdin?.on("error", () => {
+    // Ignore EPIPE when worker exits while frames/requests are in flight
   });
   let msgHandler: ((line: string) => void) | undefined;
   let binHandler: ((frame: MediaFrame) => void) | undefined;
@@ -128,6 +132,8 @@ export class NativeWorkerBridge {
   private readonly maxRestarts = 3;
 
   private readonly binaryListeners = new Set<(frame: MediaFrame) => void>();
+  private readonly eventListeners = new Set<(ev: NativeEvent) => void>();
+  private readonly exitListeners = new Set<(code: number | null) => void>();
 
   constructor(
     private readonly deps: {
@@ -142,6 +148,16 @@ export class NativeWorkerBridge {
   onBinaryFrame(listener: (frame: MediaFrame) => void): () => void {
     this.binaryListeners.add(listener);
     return () => this.binaryListeners.delete(listener);
+  }
+
+  onEvent(listener: (ev: NativeEvent) => void): () => void {
+    this.eventListeners.add(listener);
+    return () => this.eventListeners.delete(listener);
+  }
+
+  onExit(listener: (code: number | null) => void): () => void {
+    this.exitListeners.add(listener);
+    return () => this.exitListeners.delete(listener);
   }
 
   sendBinaryFrame(frame: Buffer): void {
@@ -329,6 +345,9 @@ export class NativeWorkerBridge {
     const evtParsed = NativeEventSchema.safeParse(raw);
     if (evtParsed.success) {
       if (evtParsed.data.generation !== this.generation) return;
+      for (const listener of this.exitListeners.size >= 0 ? this.eventListeners : []) {
+        listener(evtParsed.data);
+      }
       this.deps.events?.publish({
         type: "system.notice",
         level: "info",
@@ -353,6 +372,10 @@ export class NativeWorkerBridge {
       this.pending.delete(id);
     }
     this.transport = undefined;
+
+    for (const listener of this.exitListeners) {
+      listener(code);
+    }
 
     if (!wasStopping && this.restartCount < this.maxRestarts && !this.deps.policy?.isEmergencyStopActive()) {
       this.restartCount += 1;
@@ -422,7 +445,19 @@ export class NativeWorkerBridge {
         "media.frame_codec",
         ...(sandboxVerified ? ["sandbox.fs_jail", "sandbox.process_supervision"] : []),
         ...(nativeWorkerVerified
-          ? ["worker.handshake", "worker.heartbeat", "audio.devices", "audio.resample", "audio.vad_process"]
+          ? [
+              "worker.handshake",
+              "worker.heartbeat",
+              "audio.devices",
+              "audio.capture_start",
+              "audio.capture_stop",
+              "audio.playback_start",
+              "audio.playback_flush",
+              "audio.playback_status",
+              "audio.playback_stop",
+              "audio.resample",
+              "audio.vad_process",
+            ]
           : []),
       ],
       unsupportedOperations: [

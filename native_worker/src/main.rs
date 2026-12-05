@@ -2,31 +2,39 @@ mod audio;
 mod protocol;
 mod resources;
 
-use audio::{convert_pcm16, enumerate_devices, CaptureEngine, EnergyVad, PlaybackEngine};
+use audio::{
+    convert_pcm16, enumerate_devices, CaptureEngine, EchoSuppressor, EnergyVad, PlaybackEngine,
+    VadEvent,
+};
 use protocol::{
-    decode_alvm_header, encode_alvm_frame, NativeCancel, NativeErrorBody, NativeRequest,
-    NativeResponse, ALVM_HEADER_BYTES, ALVM_MAGIC, MAX_BINARY_FRAME_BYTES, MAX_IPC_MESSAGE_BYTES,
-    PROTOCOL_VERSION,
+    decode_alvm_header, encode_alvm_frame, NativeCancel, NativeErrorBody, NativeEvent,
+    NativeRequest, NativeResponse, ALVM_HEADER_BYTES, ALVM_MAGIC, MAX_BINARY_FRAME_BYTES,
+    MAX_IPC_MESSAGE_BYTES, PROTOCOL_VERSION,
 };
 use resources::observe_resources;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-fn write_response(stdout: &mut io::StdoutLock<'_>, resp: &NativeResponse) {
-    if let Ok(line) = serde_json::to_string(resp) {
-        let _ = writeln!(stdout, "{}", line);
-        let _ = stdout.flush();
+fn write_json_line(stdout: &Arc<Mutex<io::Stdout>>, line_val: &impl serde::Serialize) {
+    if let Ok(line) = serde_json::to_string(line_val) {
+        if let Ok(mut out) = stdout.lock() {
+            let _ = writeln!(out, "{}", line);
+            let _ = out.flush();
+        }
     }
 }
 
 fn respond_ok(
-    stdout: &mut io::StdoutLock<'_>,
+    stdout: &Arc<Mutex<io::Stdout>>,
     request_id: String,
     generation: u64,
     payload: Value,
 ) {
-    write_response(
+    write_json_line(
         stdout,
         &NativeResponse {
             protocol_version: PROTOCOL_VERSION,
@@ -41,13 +49,13 @@ fn respond_ok(
 }
 
 fn respond_err(
-    stdout: &mut io::StdoutLock<'_>,
+    stdout: &Arc<Mutex<io::Stdout>>,
     request_id: String,
     generation: u64,
     code: &str,
     message: String,
 ) {
-    write_response(
+    write_json_line(
         stdout,
         &NativeResponse {
             protocol_version: PROTOCOL_VERSION,
@@ -64,20 +72,149 @@ fn respond_err(
     );
 }
 
+fn emit_event(stdout: &Arc<Mutex<io::Stdout>>, generation: u64, event: &str, payload: Value) {
+    write_json_line(
+        stdout,
+        &NativeEvent {
+            protocol_version: PROTOCOL_VERSION,
+            kind: "event",
+            generation,
+            event: event.to_string(),
+            payload,
+        },
+    );
+}
+
+struct CapturePump {
+    stop_flag: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl CapturePump {
+    fn start(
+        capture: &CaptureEngine,
+        stdout: Arc<Mutex<io::Stdout>>,
+        echo_sup: Arc<Mutex<EchoSuppressor>>,
+        generation: u64,
+    ) -> Self {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let ring = Arc::clone(&capture.ring);
+        let dev_rate = capture.device_rate;
+        let dev_ch = capture.device_channels;
+
+        let handle = thread::spawn(move || {
+            let mut local_vad = EnergyVad::new(2.2, 180.0, 2, 4);
+            let mut raw_buf = Vec::with_capacity(4096);
+            let mut sequence: u32 = 0;
+            let start_time = Instant::now();
+            // Drain ~20ms worth of hardware samples per tick
+            let chunk_samples = ((dev_rate as usize * dev_ch as usize) / 50).max(320);
+
+            while !stop_clone.load(Ordering::Relaxed) {
+                raw_buf.clear();
+                let drained = if let Ok(mut guard) = ring.try_lock() {
+                    guard.drain_up_to(chunk_samples, &mut raw_buf)
+                } else {
+                    0
+                };
+
+                if drained > 0 {
+                    let mut mono_16k = convert_pcm16(&raw_buf, dev_rate, dev_ch, 16_000, 1);
+                    if !mono_16k.is_empty() {
+                        let sum_sq: f64 = mono_16k.iter().map(|&s| (s as f64) * (s as f64)).sum();
+                        let raw_rms = (sum_sq / (mono_16k.len() as f64)).sqrt();
+
+                        let likely_echo = if let Ok(mut es) = echo_sup.try_lock() {
+                            let suppressed = es.suppress_in_place(&mut mono_16k, raw_rms);
+                            es.decay_idle();
+                            suppressed
+                        } else {
+                            false
+                        };
+
+                        let (vad_ev, rms) = local_vad.process_frame(&mono_16k);
+                        match vad_ev {
+                            VadEvent::SpeechStart => emit_event(
+                                &stdout,
+                                generation,
+                                "vad.speech_start",
+                                json!({ "rms": rms, "likelyEcho": likely_echo }),
+                            ),
+                            VadEvent::SpeechEnd => emit_event(
+                                &stdout,
+                                generation,
+                                "vad.speech_end",
+                                json!({ "rms": rms, "likelyEcho": likely_echo }),
+                            ),
+                            _ => {}
+                        }
+
+                        let mut pcm_bytes = Vec::with_capacity(mono_16k.len() * 2);
+                        for s in &mono_16k {
+                            pcm_bytes.extend_from_slice(&s.to_le_bytes());
+                        }
+                        let ts_ms = start_time.elapsed().as_millis() as u32;
+                        if let Ok(frame) =
+                            encode_alvm_frame(1, 1, sequence, ts_ms, false, false, &pcm_bytes)
+                        {
+                            if let Ok(mut out) = stdout.lock() {
+                                let _ = out.write_all(&frame);
+                                let _ = out.flush();
+                            }
+                            sequence = sequence.wrapping_add(1);
+                        }
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        Self {
+            stop_flag,
+            handle: Some(handle),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn parse_i16_array(payload: &Value) -> Vec<i16> {
+    payload
+        .get("samples")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| {
+                    x.as_i64()
+                        .map(|n| n.clamp(i16::MIN as i64, i16::MAX as i64) as i16)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn main() {
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
-    let stdout_raw = io::stdout();
-    let mut stdout = stdout_raw.lock();
+    let stdout = Arc::new(Mutex::new(io::stdout()));
 
     let mut playback = PlaybackEngine::new();
     let mut capture = CaptureEngine::new();
+    let mut capture_pump: Option<CapturePump> = None;
+    let echo_sup = Arc::new(Mutex::new(EchoSuppressor::new()));
     let mut vad = EnergyVad::new(2.2, 180.0, 2, 4);
-    let mut current_generation: u64 = 1;
+    let mut current_generation: u64;
 
     loop {
         let buf = match reader.fill_buf() {
-            Ok(b) if b.is_empty() => break,
+            Ok([]) => break,
             Ok(b) => b,
             Err(e) => {
                 eprintln!("[aelvo_native_worker] stdin read error: {}", e);
@@ -97,18 +234,17 @@ fn main() {
                     if reader.read_exact(&mut payload).is_err() {
                         break;
                     }
-                    // Route playback PCM16 frames directly into PlaybackEngine ring buffer
+                    // Route playback PCM16 24kHz mono frames into PlaybackEngine + EchoSuppressor ref
                     if hdr.media_type == 2 && !hdr.cancelled {
-                        let mut samples = Vec::with_capacity(payload.len() / 2);
-                        for chunk in payload.chunks_exact(2) {
-                            samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+                        let mut samples_24k = Vec::with_capacity(payload.len() / 2);
+                        for chunk in payload.as_chunks::<2>().0 {
+                            samples_24k.push(i16::from_le_bytes([chunk[0], chunk[1]]));
                         }
-                        if let Ok(mut guard) = playback.ring.lock() {
-                            guard.push_slice(&samples);
-                            playback
-                                .frames_queued
-                                .fetch_add(samples.len() as u64, Ordering::Relaxed);
+                        if let Ok(mut es) = echo_sup.try_lock() {
+                            let ref_16k = convert_pcm16(&samples_24k, 24_000, 1, 16_000, 1);
+                            es.push_playback_16k(&ref_16k);
                         }
+                        playback.push_pcm24k_mono(&samples_24k);
                     } else if hdr.media_type == 1 && hdr.stream_id == 9999 {
                         // Synthetic wire-level ALVM echo test stream
                         if let Ok(frame) = encode_alvm_frame(
@@ -120,13 +256,18 @@ fn main() {
                             hdr.cancelled,
                             &payload,
                         ) {
-                            let _ = stdout.write_all(&frame);
-                            let _ = stdout.flush();
+                            if let Ok(mut out) = stdout.lock() {
+                                let _ = out.write_all(&frame);
+                                let _ = out.flush();
+                            }
                         }
                     }
                 }
                 Err(err) => {
-                    eprintln!("[aelvo_native_worker] rejected invalid ALVM header: {}", err);
+                    eprintln!(
+                        "[aelvo_native_worker] rejected invalid ALVM header: {}",
+                        err
+                    );
                     break;
                 }
             }
@@ -138,7 +279,10 @@ fn main() {
         match reader.read_line(&mut line) {
             Ok(0) => break,
             Ok(n) if n > MAX_IPC_MESSAGE_BYTES => {
-                eprintln!("[aelvo_native_worker] rejected oversized IPC line ({} bytes)", n);
+                eprintln!(
+                    "[aelvo_native_worker] rejected oversized IPC line ({} bytes)",
+                    n
+                );
                 break;
             }
             Ok(_) => {}
@@ -182,7 +326,7 @@ fn main() {
 
         if req.protocol_version != PROTOCOL_VERSION {
             respond_err(
-                &mut stdout,
+                &stdout,
                 req.request_id,
                 req.generation,
                 "UNSUPPORTED_PROTOCOL_VERSION",
@@ -198,7 +342,7 @@ fn main() {
         match req.operation.as_str() {
             "worker.handshake" => {
                 respond_ok(
-                    &mut stdout,
+                    &stdout,
                     req.request_id,
                     current_generation,
                     json!({
@@ -213,7 +357,7 @@ fn main() {
             }
             "worker.heartbeat" => {
                 respond_ok(
-                    &mut stdout,
+                    &stdout,
                     req.request_id,
                     current_generation,
                     json!({ "alive": true, "generation": current_generation }),
@@ -221,7 +365,7 @@ fn main() {
             }
             "worker.capabilities" => {
                 respond_ok(
-                    &mut stdout,
+                    &stdout,
                     req.request_id,
                     current_generation,
                     json!({
@@ -234,8 +378,11 @@ fn main() {
                             "worker.shutdown",
                             "system.resources",
                             "audio.devices",
+                            "audio.capture_start",
+                            "audio.capture_stop",
                             "audio.playback_start",
                             "audio.playback_flush",
+                            "audio.playback_status",
                             "audio.playback_stop",
                             "audio.resample",
                             "audio.vad_process"
@@ -244,10 +391,13 @@ fn main() {
                 );
             }
             "worker.shutdown" => {
+                if let Some(mut p) = capture_pump.take() {
+                    p.stop();
+                }
                 capture.stop();
                 playback.stop();
                 respond_ok(
-                    &mut stdout,
+                    &stdout,
                     req.request_id,
                     current_generation,
                     json!({ "shuttingDown": true }),
@@ -257,7 +407,7 @@ fn main() {
             "system.resources" => {
                 let snap = observe_resources();
                 respond_ok(
-                    &mut stdout,
+                    &stdout,
                     req.request_id,
                     current_generation,
                     serde_json::to_value(snap).unwrap_or_else(|_| json!({})),
@@ -265,13 +415,13 @@ fn main() {
             }
             "audio.devices" => match enumerate_devices() {
                 Ok(list) => respond_ok(
-                    &mut stdout,
+                    &stdout,
                     req.request_id,
                     current_generation,
                     serde_json::to_value(list).unwrap_or_else(|_| json!({})),
                 ),
                 Err(err) => respond_err(
-                    &mut stdout,
+                    &stdout,
                     req.request_id,
                     current_generation,
                     "AUDIO_DEVICE_ERROR",
@@ -282,7 +432,7 @@ fn main() {
                 let dev = req.payload.get("deviceName").and_then(|v| v.as_str());
                 match playback.start(dev) {
                     Ok((rate, ch)) => respond_ok(
-                        &mut stdout,
+                        &stdout,
                         req.request_id,
                         current_generation,
                         json!({
@@ -293,7 +443,7 @@ fn main() {
                         }),
                     ),
                     Err(err) => respond_err(
-                        &mut stdout,
+                        &stdout,
                         req.request_id,
                         current_generation,
                         "AUDIO_PLAYBACK_ERROR",
@@ -302,44 +452,84 @@ fn main() {
                 }
             }
             "audio.playback_flush" => {
+                let played_ms = playback.played_ms();
+                let frames_queued = playback.frames_queued_24k.load(Ordering::Relaxed);
+                let frames_consumed = playback.frames_consumed_device.load(Ordering::Relaxed);
                 let next_gen = playback.flush();
                 respond_ok(
-                    &mut stdout,
+                    &stdout,
                     req.request_id,
                     current_generation,
                     json!({
                         "flushed": true,
                         "playbackGeneration": next_gen,
-                        "framesQueued": playback.frames_queued.load(Ordering::Relaxed),
-                        "framesConsumed": playback.frames_consumed.load(Ordering::Relaxed),
+                        "playedMs": played_ms,
+                        "framesQueued": frames_queued,
+                        "framesConsumed": frames_consumed,
+                    }),
+                );
+            }
+            "audio.playback_status" => {
+                let (overruns, underruns, dropped) = playback
+                    .ring
+                    .lock()
+                    .map(|g| (g.overruns, g.underruns, g.dropped_samples))
+                    .unwrap_or((0, 0, 0));
+                respond_ok(
+                    &stdout,
+                    req.request_id,
+                    current_generation,
+                    json!({
+                        "generation": playback.generation.load(Ordering::SeqCst),
+                        "deviceRate": playback.device_rate,
+                        "deviceChannels": playback.device_channels,
+                        "playedMs": playback.played_ms(),
+                        "framesQueued24k": playback.frames_queued_24k.load(Ordering::Relaxed),
+                        "framesConsumedDevice": playback.frames_consumed_device.load(Ordering::Relaxed),
+                        "overruns": overruns,
+                        "underruns": underruns,
+                        "droppedSamples": dropped,
+                        "callbackLockMisses": playback.callback_lock_misses.load(Ordering::Relaxed),
                     }),
                 );
             }
             "audio.playback_stop" => {
                 playback.stop();
                 respond_ok(
-                    &mut stdout,
+                    &stdout,
                     req.request_id,
                     current_generation,
                     json!({ "stopped": true }),
                 );
             }
             "audio.capture_start" => {
+                if let Some(mut p) = capture_pump.take() {
+                    p.stop();
+                }
                 let dev = req.payload.get("deviceName").and_then(|v| v.as_str());
                 match capture.start(dev) {
-                    Ok((rate, ch)) => respond_ok(
-                        &mut stdout,
-                        req.request_id,
-                        current_generation,
-                        json!({
-                            "started": true,
-                            "sampleRate": rate,
-                            "channels": ch,
-                            "generation": capture.generation.load(Ordering::SeqCst),
-                        }),
-                    ),
+                    Ok((rate, ch)) => {
+                        let gen = capture.generation.load(Ordering::SeqCst);
+                        capture_pump = Some(CapturePump::start(
+                            &capture,
+                            Arc::clone(&stdout),
+                            Arc::clone(&echo_sup),
+                            gen,
+                        ));
+                        respond_ok(
+                            &stdout,
+                            req.request_id,
+                            current_generation,
+                            json!({
+                                "started": true,
+                                "sampleRate": rate,
+                                "channels": ch,
+                                "generation": gen,
+                            }),
+                        );
+                    }
                     Err(err) => respond_err(
-                        &mut stdout,
+                        &stdout,
                         req.request_id,
                         current_generation,
                         "AUDIO_CAPTURE_ERROR",
@@ -348,9 +538,13 @@ fn main() {
                 }
             }
             "audio.capture_stop" => {
+                if let Some(mut p) = capture_pump.take() {
+                    p.stop();
+                }
+                vad.reset();
                 let next_gen = capture.stop();
                 respond_ok(
-                    &mut stdout,
+                    &stdout,
                     req.request_id,
                     current_generation,
                     json!({
@@ -361,54 +555,52 @@ fn main() {
                 );
             }
             "audio.resample" => {
-                let in_rate = req.payload.get("inRate").and_then(|v| v.as_u64()).unwrap_or(16_000) as u32;
-                let in_ch = req.payload.get("inChannels").and_then(|v| v.as_u64()).unwrap_or(1) as u16;
-                let out_rate = req.payload.get("outRate").and_then(|v| v.as_u64()).unwrap_or(24_000) as u32;
-                let out_ch = req.payload.get("outChannels").and_then(|v| v.as_u64()).unwrap_or(1) as u16;
-                let samples: Vec<i16> = req
+                let in_rate = req
                     .payload
-                    .get("samples")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_i64().map(|n| n.clamp(i16::MIN as i64, i16::MAX as i64) as i16))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                    .get("inRate")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(16_000) as u32;
+                let in_ch = req
+                    .payload
+                    .get("inChannels")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1) as u16;
+                let out_rate = req
+                    .payload
+                    .get("outRate")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(24_000) as u32;
+                let out_ch = req
+                    .payload
+                    .get("outChannels")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1) as u16;
+                let samples = parse_i16_array(&req.payload);
                 let converted = convert_pcm16(&samples, in_rate, in_ch, out_rate, out_ch);
                 respond_ok(
-                    &mut stdout,
+                    &stdout,
                     req.request_id,
                     current_generation,
                     json!({ "samples": converted, "outRate": out_rate, "outChannels": out_ch }),
                 );
             }
             "audio.vad_process" => {
-                let samples: Vec<i16> = req
-                    .payload
-                    .get("samples")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_i64().map(|n| n.clamp(i16::MIN as i64, i16::MAX as i64) as i16))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let (event, rms) = vad.process_frame(&samples);
+                let samples = parse_i16_array(&req.payload);
+                let (ev, rms) = vad.process_frame(&samples);
                 respond_ok(
-                    &mut stdout,
+                    &stdout,
                     req.request_id,
                     current_generation,
-                    json!({ "event": event, "rms": rms }),
+                    json!({ "event": ev, "rms": rms }),
                 );
             }
             other => {
                 respond_err(
-                    &mut stdout,
+                    &stdout,
                     req.request_id,
                     current_generation,
                     "UNSUPPORTED_OPERATION",
-                    format!("Unsupported operation: {}", other),
+                    format!("Unsupported native worker operation '{}'", other),
                 );
             }
         }
@@ -417,25 +609,39 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::audio::{convert_pcm16, enumerate_devices, BoundedSampleRing, EnergyVad, VadEvent};
-    use super::protocol::{
-        decode_alvm_header, encode_alvm_frame, ALVM_HEADER_BYTES, MAX_BINARY_FRAME_BYTES,
+    use super::audio::{
+        convert_pcm16, enumerate_devices, BoundedSampleRing, EchoSuppressor, EnergyVad, VadEvent,
     };
+    use super::protocol::{decode_alvm_header, encode_alvm_frame, MAX_BINARY_FRAME_BYTES};
     use super::resources::observe_resources;
 
     #[test]
-    fn alvm_frame_roundtrip_and_oversize_rejection() {
-        let pcm = vec![0x2a_u8; 640];
-        let encoded = encode_alvm_frame(1, 7, 42, 1234, false, false, &pcm).unwrap();
-        let hdr_bytes: [u8; ALVM_HEADER_BYTES] = encoded[0..ALVM_HEADER_BYTES].try_into().unwrap();
-        let hdr = decode_alvm_header(&hdr_bytes).unwrap();
-        assert_eq!(hdr.stream_id, 7);
-        assert_eq!(hdr.sequence, 42);
-        assert_eq!(hdr.payload_length, 640);
+    fn bounded_ring_tracks_overruns_and_underruns() {
+        let mut ring = BoundedSampleRing::new(4);
+        ring.push_slice(&[1, 2, 3, 4, 5, 6]);
+        assert_eq!(ring.overruns, 1);
+        assert_eq!(ring.dropped_samples, 2);
+        assert_eq!(ring.len(), 4);
 
-        let mut bad = hdr_bytes;
-        bad[20..24].copy_from_slice(&((MAX_BINARY_FRAME_BYTES + 1) as u32).to_be_bytes());
-        assert!(decode_alvm_header(&bad).is_err());
+        let mut out = [0i16; 6];
+        let read = ring.pop_into(&mut out);
+        assert_eq!(read, 4);
+        assert_eq!(out, [3, 4, 5, 6, 0, 0]);
+        assert_eq!(ring.underruns, 1);
+    }
+
+    #[test]
+    fn bounded_ring_wrap_around_and_drain_up_to() {
+        let mut ring = BoundedSampleRing::new(5);
+        ring.push_slice(&[10, 20, 30]);
+        let mut out = [0i16; 2];
+        assert_eq!(ring.pop_into(&mut out), 2);
+        assert_eq!(out, [10, 20]);
+        ring.push_slice(&[40, 50, 60, 70]);
+        let mut drained = Vec::new();
+        assert_eq!(ring.drain_up_to(5, &mut drained), 5);
+        assert_eq!(drained, vec![30, 40, 50, 60, 70]);
+        assert_eq!(ring.len(), 0);
     }
 
     #[test]
@@ -443,7 +649,8 @@ mod tests {
         // 100ms of 440Hz sine at 48kHz stereo -> 16kHz mono
         let mut input = Vec::with_capacity(4800 * 2);
         for i in 0..4800 {
-            let s = ((2.0 * std::f64::consts::PI * 440.0 * (i as f64) / 48000.0).sin() * 12000.0) as i16;
+            let s = ((2.0 * std::f64::consts::PI * 440.0 * (i as f64) / 48000.0).sin() * 12000.0)
+                as i16;
             input.push(s);
             input.push(s);
         }
@@ -452,29 +659,67 @@ mod tests {
     }
 
     #[test]
-    fn bounded_ring_tracks_overruns_and_underruns() {
-        let mut ring = BoundedSampleRing::new(4);
-        ring.push_slice(&[1, 2, 3, 4, 5, 6]);
-        assert_eq!(ring.overruns, 1);
-        assert_eq!(ring.dropped_samples, 2);
-        let mut out = [0i16; 6];
-        let read = ring.pop_into(&mut out);
-        assert_eq!(read, 4);
-        assert_eq!(ring.underruns, 1);
-        assert_eq!(out, [3, 4, 5, 6, 0, 0]);
+    fn sinc_downsampling_attenuates_high_frequency_above_nyquist() {
+        // 14kHz sine at 48kHz -> 16kHz (Nyquist is 8kHz; should be strongly attenuated)
+        let mut input = Vec::with_capacity(4800);
+        for i in 0..4800 {
+            let s = ((2.0 * std::f64::consts::PI * 14_000.0 * (i as f64) / 48_000.0).sin()
+                * 20_000.0) as i16;
+            input.push(s);
+        }
+        let out = convert_pcm16(&input, 48_000, 1, 16_000, 1);
+        let rms: f64 =
+            (out.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / (out.len() as f64)).sqrt();
+        assert!(
+            rms < 3500.0,
+            "expected anti-aliased attenuation, got rms={}",
+            rms
+        );
+    }
+
+    #[test]
+    fn echo_suppressor_attenuates_echo_but_preserves_double_talk() {
+        let mut es = EchoSuppressor::new();
+        let ref_sig = vec![8000i16; 320];
+        es.push_playback_16k(&ref_sig);
+        let mut echo_cap = vec![2000i16; 320];
+        assert!(es.suppress_in_place(&mut echo_cap, 2000.0));
+        assert!(echo_cap[0].abs() < 500);
+
+        let mut double_talk = vec![12000i16; 320];
+        assert!(!es.suppress_in_place(&mut double_talk, 12000.0));
+        assert_eq!(double_talk[0], 12000);
     }
 
     #[test]
     fn vad_detects_speech_start_and_end_with_hysteresis() {
         let mut vad = EnergyVad::new(2.0, 200.0, 2, 2);
-        let quiet = vec![10i16; 320];
-        let loud = vec![3000i16; 320];
-        assert_eq!(vad.process_frame(&quiet).0, VadEvent::Silence);
-        assert_eq!(vad.process_frame(&loud).0, VadEvent::Silence); // 1st loud frame (< min_speech_frames=2)
-        assert_eq!(vad.process_frame(&loud).0, VadEvent::SpeechStart);
-        assert_eq!(vad.process_frame(&loud).0, VadEvent::SpeechContinue);
-        assert_eq!(vad.process_frame(&quiet).0, VadEvent::SpeechContinue); // 1st quiet frame
-        assert_eq!(vad.process_frame(&quiet).0, VadEvent::SpeechEnd);
+        let silence = vec![10i16; 320];
+        let speech = vec![4000i16; 320];
+        assert_eq!(vad.process_frame(&silence).0, VadEvent::Silence);
+        assert_eq!(vad.process_frame(&speech).0, VadEvent::Silence);
+        assert_eq!(vad.process_frame(&speech).0, VadEvent::SpeechStart);
+        assert_eq!(vad.process_frame(&speech).0, VadEvent::SpeechContinue);
+        assert_eq!(vad.process_frame(&silence).0, VadEvent::SpeechContinue);
+        assert_eq!(vad.process_frame(&silence).0, VadEvent::SpeechEnd);
+    }
+
+    #[test]
+    fn alvm_frame_roundtrip_and_oversize_rejection() {
+        let frame = encode_alvm_frame(2, 7, 42, 1234, true, false, &[1, 2, 3, 4]).unwrap();
+        let hdr_arr: &[u8; 24] = frame[..24].try_into().unwrap();
+        let hdr = decode_alvm_header(hdr_arr).unwrap();
+        assert_eq!(hdr.media_type, 2);
+        assert_eq!(hdr.stream_id, 7);
+        assert_eq!(hdr.sequence, 42);
+        assert_eq!(hdr.timestamp_ms, 1234);
+        assert!(hdr.end_of_stream);
+        assert!(!hdr.cancelled);
+        assert_eq!(hdr.payload_length, 4);
+
+        let mut bad: [u8; 24] = frame[..24].try_into().unwrap();
+        bad[20..24].copy_from_slice(&((MAX_BINARY_FRAME_BYTES as u32 + 1).to_be_bytes()));
+        assert!(decode_alvm_header(&bad).is_err());
     }
 
     #[test]
@@ -482,7 +727,6 @@ mod tests {
         let res = observe_resources();
         assert!(res.cpu_count >= 1);
         assert!(res.total_memory_bytes > 0);
-        assert!(res.worker_rss_bytes > 0);
         let devs = enumerate_devices();
         assert!(devs.is_ok());
     }

@@ -64,6 +64,7 @@ import { RecoveryManager } from "./runtime/recovery/manager.js";
 import { AgentExecutionController } from "./runtime/agent/agent-executor.js";
 import type { RuntimeEvent, RuntimeRequest } from "./shared/contracts/index.js";
 import { AelvoError } from "./shared/errors/index.js";
+import { VoiceSessionController } from "./voice/session-controller.js";
 
 /** Bound every production provider request so a stalled network cannot hang a CLI/app. */
 const PROVIDER_REQUEST_TIMEOUT_MS = 60_000;
@@ -133,6 +134,7 @@ export class AelvoApplication {
   readonly autonomy: AutonomousSchedulerRuntime;
   readonly native: NativeWorkerBridge;
   readonly audio: NativeAudioController;
+  readonly voice: VoiceSessionController;
 
   get providerCredentialSource(): ProviderCredentialSource {
     return this._providerCredentialSource;
@@ -369,6 +371,13 @@ export class AelvoApplication {
         : {}),
     });
     this.audio = new NativeAudioController(this.native);
+    this.voice = new VoiceSessionController({
+      live: this.live,
+      audio: this.audio,
+      policy: this.policy,
+      events: this.events,
+      ...(this.config.liveModel ? { defaultModel: this.config.liveModel } : {}),
+    });
     this.health = new HealthMonitor();
     this.health.register("storage", () => {
       const check = this.db.get<{ quick_check: string }>("PRAGMA quick_check");
@@ -543,11 +552,23 @@ export class AelvoApplication {
     approvalId: string,
     approved: boolean,
     decidedBy: "user" | "cli" | "bridge" | "system" | "model" = "user",
-  ): Promise<RunResult> {
-    return this.coordinator.resolveApproval(approvalId, approved, decidedBy);
+  ): Promise<RunResult | undefined> {
+    if (decidedBy === "model") {
+      throw new AelvoError("APPROVAL_INVALID", "Model output cannot approve or deny actions");
+    }
+    const activeVoice = this.voice.getActiveLiveSession();
+    if (activeVoice) {
+      const snap = this.voice.snapshot();
+      if (snap.pendingApprovalId === approvalId) {
+        await activeVoice.resolveApproval(approvalId, approved);
+        return undefined;
+      }
+    }
+    return await this.coordinator.resolveApproval(approvalId, approved);
   }
 
   activateEmergencyStop(actor: "user" | "cli" | "bridge" | "system" | "model" = "user", reason?: string) {
+    void this.voice.emergencyStop();
     return this.emergencyStop.activate(actor, reason);
   }
 
@@ -616,6 +637,7 @@ export class AelvoApplication {
       emergencyStop: this.policy.isEmergencyStopActive(),
       activeRuns: this.coordinator.activeRuns(),
       liveSessions: this.live.activeSessions(),
+      voice: this.voice.snapshot(),
       toolExecution: this.executor.stats(),
       recovery: this.recovery.stats(),
       metrics: this.metrics.summary(),
@@ -633,6 +655,7 @@ export class AelvoApplication {
   }
 
   close(): void {
+    void this.voice.stop("app_close");
     void this.audio.stopAll();
     void this.native.stop();
     this.autonomy.stop();

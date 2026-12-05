@@ -102,10 +102,10 @@ describe.runIf(Boolean(WORKER_BIN))("M10/M11 Real Compiled Rust native_worker In
     const gen1 = audioCtrl.getPlaybackGeneration();
     expect(audioCtrl.submitPlaybackAudio(Buffer.alloc(960, 0x11), gen1)).toBe(true);
     const gen2 = await audioCtrl.interruptPlayback();
-    expect(gen2).toBe(gen1 + 1);
+    expect(gen2.playbackGeneration).toBe(gen1 + 1);
     // Late frames from interrupted gen1 are rejected
     expect(audioCtrl.submitPlaybackAudio(Buffer.alloc(960, 0x22), gen1)).toBe(false);
-    expect(audioCtrl.submitPlaybackAudio(Buffer.alloc(960, 0x33), gen2)).toBe(true);
+    expect(audioCtrl.submitPlaybackAudio(Buffer.alloc(960, 0x33), gen2.playbackGeneration)).toBe(true);
 
     // 7. Graceful shutdown
     const shut = await bridge.request("worker.shutdown");

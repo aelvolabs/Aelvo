@@ -1,6 +1,7 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::SampleFormat;
 use serde::Serialize;
-use std::collections::VecDeque;
+use std::f64::consts::PI;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +16,7 @@ pub struct AudioDeviceInfo {
     pub sample_rate_min: Option<u32>,
     pub sample_rate_max: Option<u32>,
     pub channels: Option<u16>,
+    pub sample_format: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -36,10 +38,17 @@ pub fn enumerate_devices() -> Result<AudioDeviceList, String> {
         for d in devs {
             let name = d.name().unwrap_or_else(|_| "unknown-input".to_string());
             let is_default_input = default_in.as_deref() == Some(name.as_str());
-            let (min_r, max_r, ch) = d
+            let (min_r, max_r, ch, fmt) = d
                 .default_input_config()
-                .map(|c| (Some(c.sample_rate().0), Some(c.sample_rate().0), Some(c.channels())))
-                .unwrap_or((None, None, None));
+                .map(|c| {
+                    (
+                        Some(c.sample_rate().0),
+                        Some(c.sample_rate().0),
+                        Some(c.channels()),
+                        Some(format!("{:?}", c.sample_format())),
+                    )
+                })
+                .unwrap_or((None, None, None, None));
             inputs.push(AudioDeviceInfo {
                 name,
                 is_input: true,
@@ -49,6 +58,7 @@ pub fn enumerate_devices() -> Result<AudioDeviceList, String> {
                 sample_rate_min: min_r,
                 sample_rate_max: max_r,
                 channels: ch,
+                sample_format: fmt,
             });
         }
     }
@@ -58,10 +68,17 @@ pub fn enumerate_devices() -> Result<AudioDeviceList, String> {
         for d in devs {
             let name = d.name().unwrap_or_else(|_| "unknown-output".to_string());
             let is_default_output = default_out.as_deref() == Some(name.as_str());
-            let (min_r, max_r, ch) = d
+            let (min_r, max_r, ch, fmt) = d
                 .default_output_config()
-                .map(|c| (Some(c.sample_rate().0), Some(c.sample_rate().0), Some(c.channels())))
-                .unwrap_or((None, None, None));
+                .map(|c| {
+                    (
+                        Some(c.sample_rate().0),
+                        Some(c.sample_rate().0),
+                        Some(c.channels()),
+                        Some(format!("{:?}", c.sample_format())),
+                    )
+                })
+                .unwrap_or((None, None, None, None));
             outputs.push(AudioDeviceInfo {
                 name,
                 is_input: false,
@@ -71,6 +88,7 @@ pub fn enumerate_devices() -> Result<AudioDeviceList, String> {
                 sample_rate_min: min_r,
                 sample_rate_max: max_r,
                 channels: ch,
+                sample_format: fmt,
             });
         }
     }
@@ -82,10 +100,12 @@ pub fn enumerate_devices() -> Result<AudioDeviceList, String> {
     })
 }
 
-/// Bounded audio ring buffer tracking overruns/underruns explicitly.
+/// Preallocated fixed-capacity circular ring buffer (zero heap allocation on push/pop).
 pub struct BoundedSampleRing {
-    buf: VecDeque<i16>,
+    buf: Vec<i16>,
     capacity: usize,
+    head: usize,
+    len: usize,
     pub overruns: u64,
     pub underruns: u64,
     pub dropped_samples: u64,
@@ -93,9 +113,12 @@ pub struct BoundedSampleRing {
 
 impl BoundedSampleRing {
     pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
         Self {
-            buf: VecDeque::with_capacity(capacity.max(1)),
-            capacity: capacity.max(1),
+            buf: vec![0; cap],
+            capacity: cap,
+            head: 0,
+            len: 0,
             overruns: 0,
             underruns: 0,
             dropped_samples: 0,
@@ -103,49 +126,83 @@ impl BoundedSampleRing {
     }
 
     pub fn push_slice(&mut self, samples: &[i16]) {
-        if samples.len() >= self.capacity {
-            self.overruns += 1;
-            self.dropped_samples += (self.buf.len() + samples.len() - self.capacity) as u64;
-            self.buf.clear();
-            let start = samples.len() - self.capacity;
-            self.buf.extend(&samples[start..]);
+        if samples.is_empty() {
             return;
         }
-        let needed = (self.buf.len() + samples.len()).saturating_sub(self.capacity);
+        if samples.len() >= self.capacity {
+            self.overruns += 1;
+            self.dropped_samples += (self.len + samples.len() - self.capacity) as u64;
+            let start = samples.len() - self.capacity;
+            self.buf.copy_from_slice(&samples[start..]);
+            self.head = 0;
+            self.len = self.capacity;
+            return;
+        }
+        let needed = (self.len + samples.len()).saturating_sub(self.capacity);
         if needed > 0 {
             self.overruns += 1;
             self.dropped_samples += needed as u64;
-            for _ in 0..needed {
-                let _ = self.buf.pop_front();
-            }
+            self.head = (self.head + needed) % self.capacity;
+            self.len -= needed;
         }
-        self.buf.extend(samples);
+        let write_start = (self.head + self.len) % self.capacity;
+        let first_part = (self.capacity - write_start).min(samples.len());
+        self.buf[write_start..write_start + first_part].copy_from_slice(&samples[..first_part]);
+        if first_part < samples.len() {
+            let rem = samples.len() - first_part;
+            self.buf[..rem].copy_from_slice(&samples[first_part..]);
+        }
+        self.len += samples.len();
     }
 
     pub fn pop_into(&mut self, out: &mut [i16]) -> usize {
-        let count = out.len().min(self.buf.len());
-        for item in out.iter_mut().take(count) {
-            *item = self.buf.pop_front().unwrap_or(0);
+        let count = out.len().min(self.len);
+        if count > 0 {
+            let first_part = (self.capacity - self.head).min(count);
+            out[..first_part].copy_from_slice(&self.buf[self.head..self.head + first_part]);
+            if first_part < count {
+                let rem = count - first_part;
+                out[first_part..count].copy_from_slice(&self.buf[..rem]);
+            }
+            self.head = (self.head + count) % self.capacity;
+            self.len -= count;
         }
         if count < out.len() {
             self.underruns += 1;
-            for item in out.iter_mut().skip(count) {
-                *item = 0;
-            }
+            out[count..].fill(0);
         }
         count
     }
 
-    pub fn clear(&mut self) {
-        self.buf.clear();
+    pub fn drain_up_to(&mut self, max_samples: usize, out: &mut Vec<i16>) -> usize {
+        let count = max_samples.min(self.len);
+        if count == 0 {
+            return 0;
+        }
+        out.resize(count, 0);
+        let first_part = (self.capacity - self.head).min(count);
+        out[..first_part].copy_from_slice(&self.buf[self.head..self.head + first_part]);
+        if first_part < count {
+            let rem = count - first_part;
+            out[first_part..count].copy_from_slice(&self.buf[..rem]);
+        }
+        self.head = (self.head + count) % self.capacity;
+        self.len -= count;
+        count
     }
 
+    pub fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
-        self.buf.len()
+        self.len
     }
 }
 
-/// Mix channels + linear interpolation resample with clipping protection.
+/// Mix channels + anti-aliased windowed-sinc (downsampling) / linear (upsampling) resample.
 pub fn convert_pcm16(
     input: &[i16],
     in_rate: u32,
@@ -163,33 +220,149 @@ pub fn convert_pcm16(
         return Vec::new();
     }
 
-    // Step 1: Channel mix to mono f32 if needed
+    // Step 1: Channel mix to mono f64
     let mut mono = Vec::with_capacity(in_frames);
-    for frame in 0..in_frames {
-        let mut sum: i32 = 0;
-        for c in 0..in_ch {
-            sum += input[frame * in_ch + c] as i32;
+    if in_ch == 1 {
+        for &s in &input[..in_frames] {
+            mono.push(s as f64);
         }
-        mono.push((sum as f64) / (in_ch as f64));
+    } else {
+        for frame in 0..in_frames {
+            let mut sum: i32 = 0;
+            for c in 0..in_ch {
+                sum += input[frame * in_ch + c] as i32;
+            }
+            mono.push((sum as f64) / (in_ch as f64));
+        }
     }
 
-    // Step 2: Resample via linear interpolation
-    let out_frames = ((in_frames as f64) * (out_rate as f64) / (in_rate as f64)).round().max(1.0) as usize;
+    if in_rate == out_rate {
+        if out_ch == 1 {
+            return mono
+                .into_iter()
+                .map(|v| v.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16)
+                .collect();
+        }
+        let mut out = Vec::with_capacity(in_frames * out_ch);
+        for v in mono {
+            let s = v.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+            for _ in 0..out_ch {
+                out.push(s);
+            }
+        }
+        return out;
+    }
+
+    let out_frames = ((in_frames as f64) * (out_rate as f64) / (in_rate as f64))
+        .round()
+        .max(1.0) as usize;
     let mut out = Vec::with_capacity(out_frames * out_ch);
     let ratio = (in_frames as f64) / (out_frames as f64);
 
-    for i in 0..out_frames {
-        let pos = (i as f64) * ratio;
-        let idx = (pos.floor() as usize).min(in_frames - 1);
-        let next = (idx + 1).min(in_frames - 1);
-        let frac = pos - (idx as f64);
-        let val = mono[idx] * (1.0 - frac) + mono[next] * frac;
-        let clamped = val.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
-        for _ in 0..out_ch {
-            out.push(clamped);
+    if out_rate < in_rate {
+        // Windowed-sinc anti-aliasing low-pass FIR filter for downsampling
+        let cutoff = 0.45 * (out_rate as f64) / (in_rate as f64);
+        let radius: isize = 8;
+        let radius_f = radius as f64;
+        for i in 0..out_frames {
+            let center = (i as f64) * ratio;
+            let center_idx = center.floor() as isize;
+            let mut acc = 0.0;
+            let mut w_sum = 0.0;
+            for k in (center_idx - radius)..=(center_idx + radius) {
+                let d = (k as f64) - center;
+                if d.abs() > radius_f {
+                    continue;
+                }
+                let sinc = if d.abs() < 1e-9 {
+                    2.0 * cutoff
+                } else {
+                    (2.0 * PI * cutoff * d).sin() / (PI * d)
+                };
+                // Hann window over [-radius, +radius]
+                let win = 0.5 * (1.0 + (PI * d / radius_f).cos());
+                let w = sinc * win;
+                let clamped_k = k.clamp(0, (in_frames - 1) as isize) as usize;
+                acc += mono[clamped_k] * w;
+                w_sum += w;
+            }
+            let val = if w_sum.abs() > 1e-12 {
+                acc / w_sum
+            } else {
+                mono[center_idx.clamp(0, (in_frames - 1) as isize) as usize]
+            };
+            let clamped = val.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+            for _ in 0..out_ch {
+                out.push(clamped);
+            }
+        }
+    } else {
+        for i in 0..out_frames {
+            let pos = (i as f64) * ratio;
+            let idx = (pos.floor() as usize).min(in_frames - 1);
+            let next = (idx + 1).min(in_frames - 1);
+            let frac = pos - (idx as f64);
+            let val = mono[idx] * (1.0 - frac) + mono[next] * frac;
+            let clamped = val.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+            for _ in 0..out_ch {
+                out.push(clamped);
+            }
         }
     }
     out
+}
+
+/// Lightweight playback-reference echo suppressor (NOT full WebRTC AEC3).
+/// Tracks recent 16kHz playback reference energy to classify echo vs double-talk.
+pub struct EchoSuppressor {
+    ref_rms_ema: f64,
+    active: bool,
+}
+
+impl EchoSuppressor {
+    pub fn new() -> Self {
+        Self {
+            ref_rms_ema: 0.0,
+            active: false,
+        }
+    }
+
+    pub fn push_playback_16k(&mut self, samples_16k: &[i16]) {
+        if samples_16k.is_empty() {
+            self.ref_rms_ema *= 0.85;
+            if self.ref_rms_ema < 40.0 {
+                self.active = false;
+            }
+            return;
+        }
+        let sum_sq: f64 = samples_16k.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        let rms = (sum_sq / (samples_16k.len() as f64)).sqrt();
+        self.ref_rms_ema = 0.5 * self.ref_rms_ema + 0.5 * rms;
+        self.active = self.ref_rms_ema > 120.0;
+    }
+
+    pub fn decay_idle(&mut self) {
+        self.ref_rms_ema *= 0.8;
+        if self.ref_rms_ema < 40.0 {
+            self.active = false;
+        }
+    }
+
+    /// Returns true if the capture frame is likely acoustic echo rather than near-end double-talk.
+    pub fn is_likely_echo(&self, capture_rms: f64) -> bool {
+        self.active && capture_rms < (self.ref_rms_ema * 0.75)
+    }
+
+    pub fn suppress_in_place(&self, samples_16k: &mut [i16], capture_rms: f64) -> bool {
+        if self.is_likely_echo(capture_rms) {
+            for s in samples_16k.iter_mut() {
+                *s = (*s as f64 * 0.15) as i16;
+            }
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Adaptive energy-based VAD with hysteresis and pre-roll tracking.
@@ -214,7 +387,12 @@ pub enum VadEvent {
 }
 
 impl EnergyVad {
-    pub fn new(threshold_multiplier: f64, min_rms: f64, min_speech_frames: u32, min_silence_frames: u32) -> Self {
+    pub fn new(
+        threshold_multiplier: f64,
+        min_rms: f64,
+        min_speech_frames: u32,
+        min_silence_frames: u32,
+    ) -> Self {
         Self {
             noise_floor_rms: min_rms,
             threshold_multiplier: threshold_multiplier.max(1.2),
@@ -225,6 +403,12 @@ impl EnergyVad {
             min_speech_frames: min_speech_frames.max(1),
             min_silence_frames: min_silence_frames.max(1),
         }
+    }
+
+    pub fn reset(&mut self) {
+        self.in_speech = false;
+        self.speech_frames = 0;
+        self.silence_frames = 0;
     }
 
     pub fn process_frame(&mut self, pcm16: &[i16]) -> (VadEvent, f64) {
@@ -267,20 +451,54 @@ impl EnergyVad {
 pub struct PlaybackEngine {
     pub ring: Arc<Mutex<BoundedSampleRing>>,
     pub generation: Arc<AtomicU64>,
-    pub frames_queued: Arc<AtomicU64>,
-    pub frames_consumed: Arc<AtomicU64>,
+    pub frames_queued_24k: Arc<AtomicU64>,
+    pub frames_consumed_device: Arc<AtomicU64>,
+    pub callback_lock_misses: Arc<AtomicU64>,
+    pub device_rate: u32,
+    pub device_channels: u16,
     stream: Option<cpal::Stream>,
 }
 
 impl PlaybackEngine {
     pub fn new() -> Self {
         Self {
-            ring: Arc::new(Mutex::new(BoundedSampleRing::new(24_000 * 10))),
+            ring: Arc::new(Mutex::new(BoundedSampleRing::new(48_000 * 2 * 10))),
             generation: Arc::new(AtomicU64::new(1)),
-            frames_queued: Arc::new(AtomicU64::new(0)),
-            frames_consumed: Arc::new(AtomicU64::new(0)),
+            frames_queued_24k: Arc::new(AtomicU64::new(0)),
+            frames_consumed_device: Arc::new(AtomicU64::new(0)),
+            callback_lock_misses: Arc::new(AtomicU64::new(0)),
+            device_rate: 24_000,
+            device_channels: 1,
             stream: None,
         }
+    }
+
+    pub fn push_pcm24k_mono(&self, samples_24k: &[i16]) {
+        if samples_24k.is_empty() {
+            return;
+        }
+        let converted = if self.device_rate == 24_000 && self.device_channels == 1 {
+            samples_24k.to_vec()
+        } else {
+            convert_pcm16(
+                samples_24k,
+                24_000,
+                1,
+                self.device_rate,
+                self.device_channels,
+            )
+        };
+        if let Ok(mut guard) = self.ring.lock() {
+            guard.push_slice(&converted);
+            self.frames_queued_24k
+                .fetch_add(samples_24k.len() as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn played_ms(&self) -> u64 {
+        let consumed = self.frames_consumed_device.load(Ordering::Relaxed);
+        let rate = self.device_rate.max(1) as u64;
+        (consumed * 1000) / rate
     }
 
     pub fn start(&mut self, device_name: Option<&str>) -> Result<(u32, u16), String> {
@@ -299,28 +517,88 @@ impl PlaybackEngine {
         let config = device.default_output_config().map_err(|e| e.to_string())?;
         let sample_rate = config.sample_rate().0;
         let channels = config.channels();
-        let ring = Arc::clone(&self.ring);
-        let consumed = Arc::clone(&self.frames_consumed);
+        let sample_format = config.sample_format();
+        self.device_rate = sample_rate;
+        self.device_channels = channels;
 
-        let stream = device
-            .build_output_stream(
-                &config.into(),
+        let ring = Arc::clone(&self.ring);
+        let consumed = Arc::clone(&self.frames_consumed_device);
+        let misses = Arc::clone(&self.callback_lock_misses);
+        let ch_usize = (channels as usize).max(1);
+        let stream_cfg: cpal::StreamConfig = config.into();
+
+        let err_fn = |err| {
+            eprintln!("[aelvo_native_worker] playback stream error: {}", err);
+        };
+
+        let stream = match sample_format {
+            SampleFormat::F32 => {
+                let mut scratch = vec![0i16; 8192];
+                device.build_output_stream(
+                    &stream_cfg,
+                    move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                        let len = data.len();
+                        if scratch.len() < len {
+                            data.fill(0.0);
+                            return;
+                        }
+                        if let Ok(mut guard) = ring.try_lock() {
+                            let read = guard.pop_into(&mut scratch[..len]);
+                            for i in 0..len {
+                                data[i] = (scratch[i] as f32) / 32768.0;
+                            }
+                            consumed.fetch_add((read / ch_usize) as u64, Ordering::Relaxed);
+                        } else {
+                            misses.fetch_add(1, Ordering::Relaxed);
+                            data.fill(0.0);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            SampleFormat::I16 => device.build_output_stream(
+                &stream_cfg,
                 move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
                     if let Ok(mut guard) = ring.try_lock() {
                         let read = guard.pop_into(data);
-                        consumed.fetch_add((read / (channels as usize).max(1)) as u64, Ordering::Relaxed);
+                        consumed.fetch_add((read / ch_usize) as u64, Ordering::Relaxed);
                     } else {
-                        for s in data.iter_mut() {
-                            *s = 0;
-                        }
+                        misses.fetch_add(1, Ordering::Relaxed);
+                        data.fill(0);
                     }
                 },
-                |err| {
-                    eprintln!("[aelvo_native_worker] playback stream error: {}", err);
-                },
+                err_fn,
                 None,
-            )
-            .map_err(|e| e.to_string())?;
+            ),
+            SampleFormat::U16 => {
+                let mut scratch = vec![0i16; 8192];
+                device.build_output_stream(
+                    &stream_cfg,
+                    move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
+                        let len = data.len();
+                        if scratch.len() < len {
+                            data.fill(32768);
+                            return;
+                        }
+                        if let Ok(mut guard) = ring.try_lock() {
+                            let read = guard.pop_into(&mut scratch[..len]);
+                            for i in 0..len {
+                                data[i] = ((scratch[i] as i32) + 32768) as u16;
+                            }
+                            consumed.fetch_add((read / ch_usize) as u64, Ordering::Relaxed);
+                        } else {
+                            misses.fetch_add(1, Ordering::Relaxed);
+                            data.fill(32768);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            other => return Err(format!("Unsupported output sample format: {:?}", other)),
+        }
+        .map_err(|e| e.to_string())?;
 
         stream.play().map_err(|e| e.to_string())?;
         self.stream = Some(stream);
@@ -332,6 +610,8 @@ impl PlaybackEngine {
         if let Ok(mut guard) = self.ring.lock() {
             guard.clear();
         }
+        self.frames_queued_24k.store(0, Ordering::Relaxed);
+        self.frames_consumed_device.store(0, Ordering::Relaxed);
         next_gen
     }
 
@@ -347,15 +627,21 @@ pub struct CaptureEngine {
     pub ring: Arc<Mutex<BoundedSampleRing>>,
     pub generation: Arc<AtomicU64>,
     pub frames_captured: Arc<AtomicU64>,
+    pub callback_lock_misses: Arc<AtomicU64>,
+    pub device_rate: u32,
+    pub device_channels: u16,
     stream: Option<cpal::Stream>,
 }
 
 impl CaptureEngine {
     pub fn new() -> Self {
         Self {
-            ring: Arc::new(Mutex::new(BoundedSampleRing::new(16_000 * 10))),
+            ring: Arc::new(Mutex::new(BoundedSampleRing::new(48_000 * 2 * 10))),
             generation: Arc::new(AtomicU64::new(1)),
             frames_captured: Arc::new(AtomicU64::new(0)),
+            callback_lock_misses: Arc::new(AtomicU64::new(0)),
+            device_rate: 16_000,
+            device_channels: 1,
             stream: None,
         }
     }
@@ -376,24 +662,77 @@ impl CaptureEngine {
         let config = device.default_input_config().map_err(|e| e.to_string())?;
         let sample_rate = config.sample_rate().0;
         let channels = config.channels();
+        let sample_format = config.sample_format();
+        self.device_rate = sample_rate;
+        self.device_channels = channels;
+
         let ring = Arc::clone(&self.ring);
         let captured = Arc::clone(&self.frames_captured);
+        let misses = Arc::clone(&self.callback_lock_misses);
+        let ch_usize = (channels as usize).max(1);
+        let stream_cfg: cpal::StreamConfig = config.into();
 
-        let stream = device
-            .build_input_stream(
-                &config.into(),
+        let err_fn = |err| {
+            eprintln!("[aelvo_native_worker] capture stream error: {}", err);
+        };
+
+        let stream = match sample_format {
+            SampleFormat::F32 => {
+                let mut scratch = vec![0i16; 8192];
+                device.build_input_stream(
+                    &stream_cfg,
+                    move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                        let len = data.len().min(scratch.len());
+                        for i in 0..len {
+                            scratch[i] = (data[i].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                        }
+                        if let Ok(mut guard) = ring.try_lock() {
+                            guard.push_slice(&scratch[..len]);
+                            captured.fetch_add((len / ch_usize) as u64, Ordering::Relaxed);
+                        } else {
+                            misses.fetch_add(1, Ordering::Relaxed);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            SampleFormat::I16 => device.build_input_stream(
+                &stream_cfg,
                 move |data: &[i16], _: &cpal::InputCallbackInfo| {
                     if let Ok(mut guard) = ring.try_lock() {
                         guard.push_slice(data);
-                        captured.fetch_add((data.len() / (channels as usize).max(1)) as u64, Ordering::Relaxed);
+                        captured.fetch_add((data.len() / ch_usize) as u64, Ordering::Relaxed);
+                    } else {
+                        misses.fetch_add(1, Ordering::Relaxed);
                     }
                 },
-                |err| {
-                    eprintln!("[aelvo_native_worker] capture stream error: {}", err);
-                },
+                err_fn,
                 None,
-            )
-            .map_err(|e| e.to_string())?;
+            ),
+            SampleFormat::U16 => {
+                let mut scratch = vec![0i16; 8192];
+                device.build_input_stream(
+                    &stream_cfg,
+                    move |data: &[u16], _: &cpal::InputCallbackInfo| {
+                        let len = data.len().min(scratch.len());
+                        for i in 0..len {
+                            scratch[i] = ((data[i] as i32) - 32768) as i16;
+                        }
+                        if let Ok(mut guard) = ring.try_lock() {
+                            guard.push_slice(&scratch[..len]);
+                            captured.fetch_add((len / ch_usize) as u64, Ordering::Relaxed);
+                        } else {
+                            misses.fetch_add(1, Ordering::Relaxed);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+            }
+            other => return Err(format!("Unsupported input sample format: {:?}", other)),
+        }
+        .map_err(|e| e.to_string())?;
 
         stream.play().map_err(|e| e.to_string())?;
         self.stream = Some(stream);

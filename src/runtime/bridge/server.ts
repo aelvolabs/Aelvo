@@ -30,12 +30,22 @@ export interface BridgeRuntime {
     sessionId?: string,
   ): Promise<RunResult>;
   cancel(runId: string): void;
-  resolveApproval(approvalId: string, approved: boolean): Promise<RunResult>;
+  resolveApproval(approvalId: string, approved: boolean): Promise<RunResult | undefined>;
   searchMemory(query: string, limit: number): unknown[];
   state(): Record<string, unknown>;
   subscribe(listener: (event: RuntimeEvent) => void): () => void;
   activateEmergencyStop?(reason?: string): unknown;
   resumeEmergencyStop?(reason?: string): unknown;
+  voiceStart?(options?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  voiceStop?(reason?: string): Promise<Record<string, unknown>>;
+  voiceInterrupt?(reason?: string): Promise<unknown>;
+  voiceMute?(muted: boolean): void;
+  voiceWakeWord?(enabled: boolean): Promise<unknown>;
+  voicePrivacy?(patch: Record<string, unknown>): Promise<unknown>;
+  voiceDevices?(): Promise<Record<string, unknown>>;
+  voiceSendText?(text: string): Promise<void>;
+  voiceState?(): Record<string, unknown>;
+  subscribeVoice?(listener: (voice: Record<string, unknown>) => void): () => void;
 }
 
 export interface BridgeOptions {
@@ -168,6 +178,13 @@ export async function startBridge(options: BridgeOptions): Promise<BridgeHandle>
       if (!state.authed || !state.scopes.has("read")) continue;
       if (state.topics.size > 0 && !state.topics.has(topicFor(event)) && !state.topics.has(event.type)) continue;
       send(ws, { type: "event", event });
+    }
+  });
+
+  const unsubscribeVoice = options.runtime.subscribeVoice?.((voice) => {
+    for (const [ws, state] of clients) {
+      if (!state.authed || !state.scopes.has("read")) continue;
+      send(ws, { type: "voice.state", voice });
     }
   });
 
@@ -307,12 +324,14 @@ export async function startBridge(options: BridgeOptions): Promise<BridgeHandle>
                 return;
               }
               const result = await options.runtime.resolveApproval(command.data.approvalId, command.data.approved);
-              send(ws, {
-                type: "run.state",
-                runId: result.runId,
-                status: result.status,
-                ...(result.output === undefined ? {} : { output: result.output }),
-              });
+              if (result) {
+                send(ws, {
+                  type: "run.state",
+                  runId: result.runId,
+                  status: result.status,
+                  ...(result.output === undefined ? {} : { output: result.output }),
+                });
+              }
               break;
             }
             case "memory.search":
@@ -352,6 +371,81 @@ export async function startBridge(options: BridgeOptions): Promise<BridgeHandle>
               options.runtime.resumeEmergencyStop(command.data.reason);
               send(ws, { type: "state", runtime: options.runtime.state() });
               break;
+            case "voice.state":
+              if (!requireScope(state, "read", "bridge.voice.state") || !options.runtime.voiceState) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Voice state unavailable"));
+                return;
+              }
+              send(ws, { type: "voice.state", voice: options.runtime.voiceState() });
+              break;
+            case "voice.devices":
+              if (!requireScope(state, "read", "bridge.voice.devices") || !options.runtime.voiceDevices) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Voice devices unavailable"));
+                return;
+              }
+              send(ws, { type: "voice.devices", devices: await options.runtime.voiceDevices() });
+              break;
+            case "voice.start":
+              if (!requireScope(state, "execute", "bridge.voice.start") || !options.runtime.voiceStart) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Voice start unauthorized or unavailable"));
+                return;
+              }
+              send(ws, { type: "voice.state", voice: await options.runtime.voiceStart(command.data) });
+              break;
+            case "voice.stop":
+              if (!requireScope(state, "execute", "bridge.voice.stop") || !options.runtime.voiceStop) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Voice stop unauthorized or unavailable"));
+                return;
+              }
+              send(ws, { type: "voice.state", voice: await options.runtime.voiceStop(command.data.reason) });
+              break;
+            case "voice.interrupt":
+              if (!requireScope(state, "execute", "bridge.voice.interrupt") || !options.runtime.voiceInterrupt) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Voice interrupt unauthorized or unavailable"));
+                return;
+              }
+              await options.runtime.voiceInterrupt(command.data.reason);
+              if (options.runtime.voiceState) {
+                send(ws, { type: "voice.state", voice: options.runtime.voiceState() });
+              }
+              break;
+            case "voice.mute":
+              if (!requireScope(state, "execute", "bridge.voice.mute") || !options.runtime.voiceMute) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Voice mute unauthorized or unavailable"));
+                return;
+              }
+              options.runtime.voiceMute(command.data.muted);
+              if (options.runtime.voiceState) {
+                send(ws, { type: "voice.state", voice: options.runtime.voiceState() });
+              }
+              break;
+            case "voice.wake_word":
+              if (!requireScope(state, "execute", "bridge.voice.wake_word") || !options.runtime.voiceWakeWord) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Wake-word control unauthorized or unavailable"));
+                return;
+              }
+              await options.runtime.voiceWakeWord(command.data.enabled);
+              if (options.runtime.voiceState) {
+                send(ws, { type: "voice.state", voice: options.runtime.voiceState() });
+              }
+              break;
+            case "voice.privacy":
+              if (!requireScope(state, "admin", "bridge.voice.privacy") || !options.runtime.voicePrivacy) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Voice privacy control unauthorized"));
+                return;
+              }
+              await options.runtime.voicePrivacy(command.data);
+              if (options.runtime.voiceState) {
+                send(ws, { type: "voice.state", voice: options.runtime.voiceState() });
+              }
+              break;
+            case "voice.send_text":
+              if (!requireScope(state, "execute", "bridge.voice.send_text") || !options.runtime.voiceSendText) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Voice text input unauthorized"));
+                return;
+              }
+              await options.runtime.voiceSendText(command.data.text);
+              break;
           }
         } catch (error) {
           sendError(ws, error);
@@ -379,6 +473,7 @@ export async function startBridge(options: BridgeOptions): Promise<BridgeHandle>
     token: primaryToken,
     close: async () => {
       unsubscribe();
+      unsubscribeVoice?.();
       for (const ws of clients.keys()) ws.close(1001, "server shutting down");
       await new Promise<void>((resolve) => wss.close(() => resolve()));
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));

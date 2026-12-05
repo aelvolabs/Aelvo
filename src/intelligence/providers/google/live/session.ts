@@ -493,7 +493,11 @@ export class GoogleLiveSession implements LiveSessionHandle {
     const previous = this.generationId;
     this.generationId = newId("gen");
     this.activityStateValue = "interrupted";
-    this.emit({ type: "interrupted", generationId: previous, providerNotified: false });
+    const hasProviderInterrupt = Boolean(this.connection?.interrupt);
+    if (hasProviderInterrupt) {
+      void Promise.resolve(this.connection!.interrupt!()).catch(() => {});
+    }
+    this.emit({ type: "interrupted", generationId: previous, providerNotified: hasProviderInterrupt });
     this.emitState();
     this.metrics("live.interruptions", 1, { model: this.model, source: "application" });
   }

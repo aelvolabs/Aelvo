@@ -121,7 +121,9 @@ async function executeWithApprovals(
       app.cancel(result.runId);
       return { ...result, status: "cancelled" };
     }
-    result = await app.resolveApproval(approval.id, true);
+    const resolved = await app.resolveApproval(approval.id, true);
+    if (!resolved) break;
+    result = resolved;
   }
   return result;
 }
@@ -397,6 +399,20 @@ async function commandServe(app: AelvoApplication): Promise<number> {
       subscribe: (listener) => app.subscribe(listener),
       activateEmergencyStop: (reason) => app.activateEmergencyStop("bridge", reason),
       resumeEmergencyStop: (reason) => app.resumeEmergencyStop("bridge", reason),
+      voiceStart: async (opts) => (await app.voice.start(opts as never)) as unknown as Record<string, unknown>,
+      voiceStop: async (reason) => (await app.voice.stop(reason)) as unknown as Record<string, unknown>,
+      voiceInterrupt: (reason) => app.voice.interrupt(reason),
+      voiceMute: (muted) => app.voice.setMuted(muted),
+      voiceWakeWord: (enabled) => app.voice.setWakeWordEnabled(enabled),
+      voicePrivacy: (patch) => app.voice.updatePrivacyPolicy(patch as never),
+      voiceDevices: async () => {
+        const res = await app.audio.listDevices();
+        return (res.payload ?? {}) as Record<string, unknown>;
+      },
+      voiceSendText: async (text) => app.voice.sendText(text),
+      voiceState: () => app.voice.snapshot() as unknown as Record<string, unknown>,
+      subscribeVoice: (listener) =>
+        app.voice.onStateChange((snap) => listener(snap as unknown as Record<string, unknown>)),
     },
     audit: app.audit,
     logger: app.logger,
@@ -628,6 +644,27 @@ async function main(argv: string[]): Promise<number> {
         const result = await probeLiveSession({ apiKey: resolved.apiKey, model: liveModel });
         print(result, true);
         return result.status === "verified" ? EXIT_OK : EXIT_ERROR;
+      }
+      case "voice": {
+        const sub = args.positional[0] ?? "status";
+        switch (sub) {
+          case "status":
+            print(app.voice.snapshot(), true);
+            return EXIT_OK;
+          case "devices": {
+            const res = await app.audio.listDevices();
+            print(res.payload ?? {}, true);
+            return EXIT_OK;
+          }
+          case "wake-word": {
+            const enable = args.positional[1] === "on" || args.positional[1] === "enable";
+            const st = await app.voice.setWakeWordEnabled(enable);
+            print(st, true);
+            return EXIT_OK;
+          }
+          default:
+            throw new Error(`Unknown voice subcommand: ${sub}`);
+        }
       }
       case "plan": {
         const input = args.positional.join(" ");

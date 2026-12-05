@@ -123,6 +123,16 @@ export function toUiEvent(message: unknown): UIEvent | null {
     return uiEvent("runtime_state", "Runtime state", envelope);
   }
 
+  if (envelope.type === "voice.state") {
+    const voice = record(envelope.voice);
+    return uiEvent("voice_state", text(voice?.state) || "disabled", voice ?? envelope);
+  }
+
+  if (envelope.type === "voice.devices") {
+    const devices = record(envelope.devices);
+    return uiEvent("voice_devices", "Audio devices", devices ?? envelope);
+  }
+
   if (envelope.type === "error") {
     const error = record(envelope.error);
     return uiEvent("agent_error", text(error?.message) || "Bridge error", envelope);

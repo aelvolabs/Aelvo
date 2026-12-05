@@ -171,11 +171,11 @@ export async function runDiagnostics(
   const nativeCaps = app.native.capabilities();
   checks.push({
     name: "native_worker",
-    status: nativeCaps.sandboxVerified ? "ok" : "warn",
+    status: nativeCaps.nativeWorkerVerified ? "ok" : "warn",
     detail: `state=${nativeCaps.workerState} os=${nativeCaps.os}/${nativeCaps.arch} sandboxVerified=${nativeCaps.sandboxVerified} nativeWorkerVerified=${nativeCaps.nativeWorkerVerified}`,
-    ...(nativeCaps.sandboxVerified
+    ...(nativeCaps.nativeWorkerVerified
       ? {}
-      : { remediation: "Install Rust (rustup) + MSVC Build Tools and run: npm run build:sandbox" }),
+      : { remediation: "Build native_worker with: cargo build --release --manifest-path native_worker/Cargo.toml" }),
   });
 
   const credentialBackendAvailable = await app.credentials.backendAvailable();

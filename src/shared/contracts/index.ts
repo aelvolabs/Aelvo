@@ -302,6 +302,30 @@ export const ServerCommandSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("subscribe"), topics: z.array(z.string().min(1).max(100)).max(50) }),
   z.object({ type: z.literal("emergency.stop"), reason: z.string().max(300).optional() }),
   z.object({ type: z.literal("emergency.resume"), reason: z.string().max(300).optional() }),
+  z.object({ type: z.literal("voice.state") }),
+  z.object({ type: z.literal("voice.devices") }),
+  z.object({
+    type: z.literal("voice.start"),
+    mode: z.enum(["manual", "push_to_talk", "wake_word", "continuous"]).optional(),
+    model: z.string().max(200).optional(),
+    voiceName: z.string().max(100).optional(),
+    inputDeviceName: z.string().max(300).optional(),
+    outputDeviceName: z.string().max(300).optional(),
+    enableNativeAudio: z.boolean().optional(),
+  }),
+  z.object({ type: z.literal("voice.stop"), reason: z.string().max(200).optional() }),
+  z.object({ type: z.literal("voice.interrupt"), reason: z.string().max(200).optional() }),
+  z.object({ type: z.literal("voice.mute"), muted: z.boolean() }),
+  z.object({ type: z.literal("voice.wake_word"), enabled: z.boolean() }),
+  z.object({
+    type: z.literal("voice.privacy"),
+    microphoneAllowed: z.boolean().optional(),
+    wakeWordStandbyAllowed: z.boolean().optional(),
+    audioTransmissionAllowed: z.boolean().optional(),
+    persistTranscriptions: z.boolean().optional(),
+    memoryFormationAllowed: z.boolean().optional(),
+  }),
+  z.object({ type: z.literal("voice.send_text"), text: z.string().trim().min(1).max(20_000) }),
 ]);
 export type ServerCommand = z.infer<typeof ServerCommandSchema>;
 
@@ -312,6 +336,8 @@ export type ServerResponse =
   | { type: "run.state"; runId: string; status: RunStatus; output?: string }
   | { type: "memory.results"; items: unknown[] }
   | { type: "state"; runtime: Record<string, unknown> }
+  | { type: "voice.state"; voice: Record<string, unknown> }
+  | { type: "voice.devices"; devices: Record<string, unknown> }
   | { type: "error"; error: { code: string; message: string } }
   | { type: "event"; event: RuntimeEvent };
 

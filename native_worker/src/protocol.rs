@@ -9,6 +9,7 @@ pub const ALVM_HEADER_BYTES: usize = 24;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
 pub struct NativeRequest {
     pub protocol_version: u32,
     pub kind: String,
@@ -22,6 +23,7 @@ pub struct NativeRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
 pub struct NativeCancel {
     pub protocol_version: u32,
     pub kind: String,
@@ -80,7 +82,8 @@ pub fn decode_alvm_header(header: &[u8; ALVM_HEADER_BYTES]) -> Result<AlvmHeader
     if version != PROTOCOL_VERSION as u8 {
         return Err(format!("Unsupported ALVM version {}", version));
     }
-    let payload_length = u32::from_be_bytes([header[20], header[21], header[22], header[23]]) as usize;
+    let payload_length =
+        u32::from_be_bytes([header[20], header[21], header[22], header[23]]) as usize;
     if payload_length > MAX_BINARY_FRAME_BYTES {
         return Err(format!(
             "ALVM payload length {} exceeds max {}",

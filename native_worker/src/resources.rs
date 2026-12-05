@@ -67,12 +67,7 @@ mod platform_mem {
             }
             let mut pmc: ProcessMemoryCounters = std::mem::zeroed();
             pmc.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
-            if K32GetProcessMemoryInfo(
-                GetCurrentProcess(),
-                &mut pmc,
-                pmc.cb,
-            ) != 0
-            {
+            if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
                 rss = pmc.working_set_size as u64;
             }
         }
@@ -88,11 +83,19 @@ mod platform_mem {
         if let Ok(info) = std::fs::read_to_string("/proc/meminfo") {
             for line in info.lines() {
                 if let Some(rest) = line.strip_prefix("MemTotal:") {
-                    if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+                    if let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                    {
                         total = kb * 1024;
                     }
                 } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                    if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+                    if let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                    {
                         avail = kb * 1024;
                     }
                 }
