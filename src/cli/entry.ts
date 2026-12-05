@@ -645,6 +645,31 @@ async function main(argv: string[]): Promise<number> {
         print(result, true);
         return result.status === "verified" ? EXIT_OK : EXIT_ERROR;
       }
+      case "os": {
+        const sub = args.positional[0] ?? "resources";
+        switch (sub) {
+          case "apps":
+            print(await app.os.listApplications(args.flags.refresh === true), true);
+            return EXIT_OK;
+          case "running":
+            print(await app.os.listRunningApplications(), true);
+            return EXIT_OK;
+          case "windows":
+            print(await app.os.listWindows(args.flags.all === true), true);
+            return EXIT_OK;
+          case "displays":
+            print(await app.os.listDisplays(), true);
+            return EXIT_OK;
+          case "resources": {
+            await app.native.start();
+            const res = await app.native.request("system.resources");
+            print(res.payload ?? {}, true);
+            return EXIT_OK;
+          }
+          default:
+            throw new Error(`Unknown os subcommand: ${sub}`);
+        }
+      }
       case "voice": {
         const sub = args.positional[0] ?? "status";
         switch (sub) {

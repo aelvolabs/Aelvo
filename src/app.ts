@@ -37,6 +37,8 @@ import { ObjectiveManager } from "./autonomy/objectives.js";
 import { AutonomousSchedulerRuntime } from "./autonomy/scheduler-runtime.js";
 import { EventTriggerEngine, ProactiveAdvisor } from "./autonomy/triggers.js";
 import { NativeAudioController } from "./native/audio-controller.js";
+import { NativeOsService } from "./native/os-service.js";
+import { createOsTools } from "./tools/os/tools.js";
 import {
   createStdioWorkerTransport,
   NativeWorkerBridge,
@@ -134,6 +136,7 @@ export class AelvoApplication {
   readonly autonomy: AutonomousSchedulerRuntime;
   readonly native: NativeWorkerBridge;
   readonly audio: NativeAudioController;
+  readonly os: NativeOsService;
   readonly voice: VoiceSessionController;
 
   get providerCredentialSource(): ProviderCredentialSource {
@@ -371,6 +374,7 @@ export class AelvoApplication {
         : {}),
     });
     this.audio = new NativeAudioController(this.native);
+    this.os = new NativeOsService(this.native);
     this.voice = new VoiceSessionController({
       live: this.live,
       audio: this.audio,
@@ -378,6 +382,14 @@ export class AelvoApplication {
       events: this.events,
       ...(this.config.liveModel ? { defaultModel: this.config.liveModel } : {}),
     });
+    this.os.bindVoiceHotkeys(this.voice, () => this.activateEmergencyStop("user", "hotkey"));
+    for (const tool of createOsTools({
+      os: this.os,
+      native: this.native,
+      isAvailable: () => process.platform === "win32" && Boolean(workerBin),
+    })) {
+      this.registry.register(tool);
+    }
     this.health = new HealthMonitor();
     this.health.register("storage", () => {
       const check = this.db.get<{ quick_check: string }>("PRAGMA quick_check");

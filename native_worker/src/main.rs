@@ -1,4 +1,5 @@
 mod audio;
+mod platform;
 mod protocol;
 mod resources;
 
@@ -208,6 +209,8 @@ fn main() {
     let mut playback = PlaybackEngine::new();
     let mut capture = CaptureEngine::new();
     let mut capture_pump: Option<CapturePump> = None;
+    let mut hotkeys = platform::start_hotkey_manager(Arc::clone(&stdout), 1);
+    let mut next_hotkey_num: i32 = 100;
     let echo_sup = Arc::new(Mutex::new(EchoSuppressor::new()));
     let mut vad = EnergyVad::new(2.2, 180.0, 2, 4);
     let mut current_generation: u64;
@@ -385,7 +388,21 @@ fn main() {
                             "audio.playback_status",
                             "audio.playback_stop",
                             "audio.resample",
-                            "audio.vad_process"
+                            "audio.vad_process",
+                            "os.applications_list",
+                            "os.applications_running",
+                            "os.application_launch",
+                            "os.application_close",
+                            "os.open_target",
+                            "os.displays_list",
+                            "os.windows_list",
+                            "os.window_manage",
+                            "os.clipboard_read",
+                            "os.clipboard_write",
+                            "os.notification_show",
+                            "os.hotkey_register",
+                            "os.hotkey_unregister",
+                            "os.hotkeys_list"
                         ],
                     }),
                 );
@@ -394,6 +411,7 @@ fn main() {
                 if let Some(mut p) = capture_pump.take() {
                     p.stop();
                 }
+                hotkeys.stop();
                 capture.stop();
                 playback.stop();
                 respond_ok(
@@ -406,11 +424,313 @@ fn main() {
             }
             "system.resources" => {
                 let snap = observe_resources();
+                let ext = platform::observe_extended_resources();
+                let mut val = serde_json::to_value(snap).unwrap_or_else(|_| json!({}));
+                if let (Some(obj), Ok(ext_val)) = (val.as_object_mut(), serde_json::to_value(ext)) {
+                    if let Some(ext_obj) = ext_val.as_object() {
+                        for (k, v) in ext_obj {
+                            obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                respond_ok(&stdout, req.request_id, current_generation, val);
+            }
+            "os.applications_list" => match platform::discover_applications() {
+                Ok(apps) => respond_ok(
+                    &stdout,
+                    req.request_id,
+                    current_generation,
+                    json!({ "applications": apps }),
+                ),
+                Err(err) => respond_err(
+                    &stdout,
+                    req.request_id,
+                    current_generation,
+                    "OS_OPERATION_FAILED",
+                    err,
+                ),
+            },
+            "os.applications_running" => match platform::list_running_applications() {
+                Ok(running) => respond_ok(
+                    &stdout,
+                    req.request_id,
+                    current_generation,
+                    json!({ "running": running }),
+                ),
+                Err(err) => respond_err(
+                    &stdout,
+                    req.request_id,
+                    current_generation,
+                    "OS_OPERATION_FAILED",
+                    err,
+                ),
+            },
+            "os.application_launch" => {
+                let target = req
+                    .payload
+                    .get("target")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let args: Vec<String> = req
+                    .payload
+                    .get("args")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                match platform::launch_application(target, &args) {
+                    Ok(res) => respond_ok(&stdout, req.request_id, current_generation, res),
+                    Err(err) => respond_err(
+                        &stdout,
+                        req.request_id,
+                        current_generation,
+                        "OS_OPERATION_FAILED",
+                        err,
+                    ),
+                }
+            }
+            "os.application_close" => {
+                let pid = req.payload.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                let force = req
+                    .payload
+                    .get("force")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                match platform::close_application(pid, force) {
+                    Ok(res) => respond_ok(&stdout, req.request_id, current_generation, res),
+                    Err(err) => respond_err(
+                        &stdout,
+                        req.request_id,
+                        current_generation,
+                        "OS_OPERATION_FAILED",
+                        err,
+                    ),
+                }
+            }
+            "os.open_target" => {
+                let target = req
+                    .payload
+                    .get("target")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match platform::open_target(target) {
+                    Ok(res) => respond_ok(&stdout, req.request_id, current_generation, res),
+                    Err(err) => respond_err(
+                        &stdout,
+                        req.request_id,
+                        current_generation,
+                        "OS_OPERATION_FAILED",
+                        err,
+                    ),
+                }
+            }
+            "os.displays_list" => match platform::list_displays() {
+                Ok(displays) => respond_ok(
+                    &stdout,
+                    req.request_id,
+                    current_generation,
+                    json!({ "displays": displays }),
+                ),
+                Err(err) => respond_err(
+                    &stdout,
+                    req.request_id,
+                    current_generation,
+                    "OS_OPERATION_FAILED",
+                    err,
+                ),
+            },
+            "os.windows_list" => {
+                let include_untitled = req
+                    .payload
+                    .get("includeUntitled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                match platform::list_windows(include_untitled) {
+                    Ok(windows) => respond_ok(
+                        &stdout,
+                        req.request_id,
+                        current_generation,
+                        json!({ "windows": windows }),
+                    ),
+                    Err(err) => respond_err(
+                        &stdout,
+                        req.request_id,
+                        current_generation,
+                        "OS_OPERATION_FAILED",
+                        err,
+                    ),
+                }
+            }
+            "os.window_manage" => {
+                let hwnd = req
+                    .payload
+                    .get("hwnd")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let action = req
+                    .payload
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let bounds = req.payload.get("bounds").and_then(|b| {
+                    Some((
+                        b.get("x")?.as_i64()? as i32,
+                        b.get("y")?.as_i64()? as i32,
+                        b.get("width")?.as_i64()? as i32,
+                        b.get("height")?.as_i64()? as i32,
+                    ))
+                });
+                match platform::manage_window(hwnd, action, bounds) {
+                    Ok(res) => respond_ok(&stdout, req.request_id, current_generation, res),
+                    Err(err) => respond_err(
+                        &stdout,
+                        req.request_id,
+                        current_generation,
+                        "OS_OPERATION_FAILED",
+                        err,
+                    ),
+                }
+            }
+            "os.clipboard_read" => {
+                let max_bytes = req
+                    .payload
+                    .get("maxBytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(65_536)
+                    .min(262_144) as usize;
+                match platform::clipboard_read(max_bytes) {
+                    Ok(snap) => respond_ok(
+                        &stdout,
+                        req.request_id,
+                        current_generation,
+                        serde_json::to_value(snap).unwrap_or_else(|_| json!({})),
+                    ),
+                    Err(err) => respond_err(
+                        &stdout,
+                        req.request_id,
+                        current_generation,
+                        "OS_OPERATION_FAILED",
+                        err,
+                    ),
+                }
+            }
+            "os.clipboard_write" => {
+                let text = req
+                    .payload
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let max_bytes = req
+                    .payload
+                    .get("maxBytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(65_536)
+                    .min(262_144) as usize;
+                match platform::clipboard_write(text, max_bytes) {
+                    Ok(res) => respond_ok(&stdout, req.request_id, current_generation, res),
+                    Err(err) => respond_err(
+                        &stdout,
+                        req.request_id,
+                        current_generation,
+                        "OS_OPERATION_FAILED",
+                        err,
+                    ),
+                }
+            }
+            "os.notification_show" => {
+                let title = req
+                    .payload
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("AELVO");
+                let body = req
+                    .payload
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match platform::show_notification(title, body) {
+                    Ok(res) => respond_ok(&stdout, req.request_id, current_generation, res),
+                    Err(err) => respond_err(
+                        &stdout,
+                        req.request_id,
+                        current_generation,
+                        "OS_OPERATION_FAILED",
+                        err,
+                    ),
+                }
+            }
+            "os.hotkey_register" => {
+                let id = req
+                    .payload
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let modifiers = req
+                    .payload
+                    .get("modifiers")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                let vk = req.payload.get("vk").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                if id.is_empty() || vk == 0 {
+                    respond_err(
+                        &stdout,
+                        req.request_id,
+                        current_generation,
+                        "INVALID_INPUT",
+                        "Hotkey requires non-empty id and vk".to_string(),
+                    );
+                } else {
+                    let num = next_hotkey_num;
+                    next_hotkey_num += 1;
+                    match hotkeys.register(id.clone(), num, modifiers, vk) {
+                        Ok(()) => respond_ok(
+                            &stdout,
+                            req.request_id,
+                            current_generation,
+                            json!({ "registered": true, "id": id, "modifiers": modifiers, "vk": vk }),
+                        ),
+                        Err(err) => respond_err(
+                            &stdout,
+                            req.request_id,
+                            current_generation,
+                            "OS_OPERATION_FAILED",
+                            err,
+                        ),
+                    }
+                }
+            }
+            "os.hotkey_unregister" => {
+                let id = req
+                    .payload
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let removed = hotkeys.unregister(id.clone());
                 respond_ok(
                     &stdout,
                     req.request_id,
                     current_generation,
-                    serde_json::to_value(snap).unwrap_or_else(|_| json!({})),
+                    json!({ "unregistered": removed, "id": id }),
+                );
+            }
+            "os.hotkeys_list" => {
+                let list: Vec<Value> = hotkeys
+                    .list()
+                    .into_iter()
+                    .map(
+                        |(id, modifiers, vk)| json!({ "id": id, "modifiers": modifiers, "vk": vk }),
+                    )
+                    .collect();
+                respond_ok(
+                    &stdout,
+                    req.request_id,
+                    current_generation,
+                    json!({ "hotkeys": list }),
                 );
             }
             "audio.devices" => match enumerate_devices() {
@@ -729,5 +1049,28 @@ mod tests {
         assert!(res.total_memory_bytes > 0);
         let devs = enumerate_devices();
         assert!(devs.is_ok());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_os_discovery_windows_displays_and_security_boundaries_work() {
+        use super::platform;
+        let apps = platform::discover_applications().expect("discover apps");
+        assert!(!apps.is_empty());
+        let running = platform::list_running_applications().expect("running apps");
+        assert!(!running.is_empty());
+        let displays = platform::list_displays().expect("displays");
+        assert!(!displays.is_empty());
+        let windows = platform::list_windows(false).expect("windows");
+        let _ = windows.len();
+        let ext = platform::observe_extended_resources();
+        assert!(ext.display_count >= 1);
+        // Shell launch and protected PID termination must fail closed
+        assert!(platform::launch_application("cmd.exe", &[]).is_err());
+        assert!(platform::launch_application("powershell.exe", &[]).is_err());
+        assert!(platform::close_application(4, true).is_err());
+        assert!(platform::close_application(std::process::id(), true).is_err());
+        // Stale HWND must fail cleanly
+        assert!(platform::manage_window(0xDEAD_BEEF, "focus", None).is_err());
     }
 }

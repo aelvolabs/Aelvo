@@ -74,8 +74,11 @@ export const DEFAULT_AVAILABLE_CAPABILITIES: readonly Capability[] = [
   "fs.write",
   "fs.delete",
   "fs.move",
+  "process.inspect",
   "process.exec",
   "app.control",
+  "clipboard",
+  "notification",
   "network",
   "integration",
   "credentials",
@@ -86,9 +89,6 @@ export const DEFAULT_AVAILABLE_CAPABILITIES: readonly Capability[] = [
 ];
 
 export const FUTURE_UNAVAILABLE_CAPABILITIES: readonly Capability[] = [
-  "process.inspect",
-  "clipboard",
-  "notification",
   "screen",
   "microphone",
 ];
