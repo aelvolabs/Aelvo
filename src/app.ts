@@ -42,6 +42,8 @@ import { IsolatedBrowserRuntime, resolveInstalledBrowserBinary } from "./percept
 import { PerceptionEngine } from "./perception/engine.js";
 import { createOsTools } from "./tools/os/tools.js";
 import { createPerceptionTools } from "./tools/perception/tools.js";
+import { ProductivityService } from "./productivity/service.js";
+import { createProductivityTools } from "./tools/productivity/tools.js";
 import {
   createStdioWorkerTransport,
   NativeWorkerBridge,
@@ -143,6 +145,7 @@ export class AelvoApplication {
   readonly browser: IsolatedBrowserRuntime;
   readonly perception: PerceptionEngine;
   readonly voice: VoiceSessionController;
+  readonly productivity: ProductivityService;
 
   get providerCredentialSource(): ProviderCredentialSource {
     return this._providerCredentialSource;
@@ -413,10 +416,18 @@ export class AelvoApplication {
     })) {
       this.registry.register(tool);
     }
+    this.productivity = new ProductivityService(this.db, this.credentials, this.paths);
+    for (const tool of createProductivityTools({ productivity: this.productivity, memory: this.memory })) {
+      this.registry.register(tool);
+    }
     this.health = new HealthMonitor();
     this.health.register("storage", () => {
       const check = this.db.get<{ quick_check: string }>("PRAGMA quick_check");
       return { healthy: check?.quick_check === "ok", detail: check?.quick_check ?? "unknown" };
+    });
+    this.health.register("productivity", () => {
+      const accounts = this.productivity.accounts.listAccounts();
+      return { healthy: true, detail: `${accounts.length} account(s)` };
     });
     this.health.register("sandbox", () => {
       const status = this.sandbox.status();
@@ -673,6 +684,14 @@ export class AelvoApplication {
       activeRuns: this.coordinator.activeRuns(),
       liveSessions: this.live.activeSessions(),
       voice: this.voice.snapshot(),
+      productivity: {
+        accounts: this.productivity.accounts.listAccounts().map((a) => ({
+          accountId: a.accountId,
+          provider: a.provider,
+          status: a.status,
+        })),
+        pendingPersonalTasks: this.productivity.local.listTasks("local", "pending").length,
+      },
       toolExecution: this.executor.stats(),
       recovery: this.recovery.stats(),
       metrics: this.metrics.summary(),
@@ -690,6 +709,7 @@ export class AelvoApplication {
   }
 
   close(): void {
+    this.productivity.close();
     void this.voice.stop("app_close");
     void this.browser.close();
     void this.audio.stopAll();

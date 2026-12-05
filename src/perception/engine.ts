@@ -71,7 +71,11 @@ export class PerceptionEngine {
     return this.snapshots.get(observationId);
   }
 
-  assertFreshObservation(observationId: string, maxAgeMs = 30_000): PerceptionSnapshot {
+  assertFreshObservation(
+    observationId: string,
+    maxAgeMs = 30_000,
+    liveCheck?: { readonly activeHwnd?: number; readonly currentBrowserUrl?: string },
+  ): PerceptionSnapshot {
     const snap = this.snapshots.get(observationId);
     if (!snap) {
       throw new AelvoError("EXECUTION_FAILED", `Unknown perception observation '${observationId}'`);
@@ -82,6 +86,14 @@ export class PerceptionEngine {
     if (Date.now() - Date.parse(snap.capturedAt) > maxAgeMs) {
       this.snapshots.set(observationId, { ...snap, validity: "stale" });
       throw new AelvoError("EXECUTION_FAILED", `Observation '${observationId}' is stale`);
+    }
+    if (liveCheck?.activeHwnd !== undefined && snap.windowHwnd !== undefined && liveCheck.activeHwnd !== snap.windowHwnd) {
+      this.snapshots.set(observationId, { ...snap, validity: "stale" });
+      throw new AelvoError("EXECUTION_FAILED", `Observation '${observationId}' invalidated by focus change`);
+    }
+    if (liveCheck?.currentBrowserUrl !== undefined && snap.browserUrl !== undefined && liveCheck.currentBrowserUrl !== snap.browserUrl) {
+      this.snapshots.set(observationId, { ...snap, validity: "stale" });
+      throw new AelvoError("EXECUTION_FAILED", `Observation '${observationId}' invalidated by navigation`);
     }
     return snap;
   }

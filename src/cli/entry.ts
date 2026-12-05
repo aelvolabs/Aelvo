@@ -11,6 +11,7 @@ import { GoogleGateway } from "../intelligence/providers/google/gateway.js";
 import { SdkProviderGateway } from "../intelligence/runtime/sdk-gateway.js";
 import { GOOGLE_API_KEY_CREDENTIAL, resolveGoogleApiKey } from "../security/credentials/provider.js";
 import { planFromRequest, materializePlan } from "../planning/planner.js";
+import { deriveProductivityRecommendations } from "../productivity/recommendations.js";
 import { toPublicError } from "../shared/errors/index.js";
 import type { ApprovalRequest, RunStatus } from "../shared/contracts/index.js";
 
@@ -757,6 +758,50 @@ async function main(argv: string[]): Promise<number> {
             return EXIT_OK;
           default:
             process.stderr.write("usage: aelvo autonomy list|create|pause|resume|cancel|revoke|tick|enable|disable|notifications\n");
+            return EXIT_USAGE;
+        }
+      }
+      case "productivity": {
+        const asJson = args.flags.json === true;
+        const sub = args.positional[0] ?? "briefing";
+        switch (sub) {
+          case "accounts":
+            print(app.productivity.accounts.listAccounts(), asJson);
+            return EXIT_OK;
+          case "tasks":
+            print(app.productivity.local.listTasks("local"), asJson);
+            return EXIT_OK;
+          case "briefing":
+            print(await app.productivity.generateDailyBriefing(), asJson);
+            return EXIT_OK;
+          case "sync": {
+            const accountId = args.positional[1];
+            if (!accountId) {
+              process.stderr.write("usage: aelvo productivity sync <accountId> [--json]\n");
+              return EXIT_USAGE;
+            }
+            print(await app.productivity.syncEmail(accountId), asJson);
+            return EXIT_OK;
+          }
+          case "recommendations": {
+            const briefing = await app.productivity.generateDailyBriefing();
+            print(deriveProductivityRecommendations(briefing), asJson);
+            return EXIT_OK;
+          }
+          case "meeting": {
+            const accountId = args.positional[1];
+            const threadId = args.positional[2];
+            if (!accountId || !threadId) {
+              process.stderr.write("usage: aelvo productivity meeting <accountId> <threadId> [--json]\n");
+              return EXIT_USAGE;
+            }
+            print(await app.productivity.workflow.prepare({ accountId, threadId }), asJson);
+            return EXIT_OK;
+          }
+          default:
+            process.stderr.write(
+              "usage: aelvo productivity accounts|tasks|briefing|sync|recommendations|meeting [--json]\n",
+            );
             return EXIT_USAGE;
         }
       }

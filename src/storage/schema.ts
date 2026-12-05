@@ -427,4 +427,80 @@ export const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    version: 9,
+    name: "personal_productivity",
+    sql: `
+      CREATE TABLE IF NOT EXISTS productivity_accounts (
+        account_id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL CHECK (provider IN ('local','google','microsoft','mcp')),
+        display_name TEXT NOT NULL,
+        tenant_id TEXT NOT NULL DEFAULT 'personal',
+        workspace_scope TEXT NOT NULL DEFAULT 'default',
+        credential_ref TEXT NOT NULL,
+        scopes_json TEXT NOT NULL DEFAULT '[]',
+        capabilities_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','expired','revoked','error')),
+        token_expires_at TEXT,
+        last_verified_at TEXT,
+        config_version INTEGER NOT NULL DEFAULT 1,
+        revoked_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS prod_accounts_provider_idx ON productivity_accounts(provider, status);
+
+      CREATE TABLE IF NOT EXISTS productivity_sync_cursors (
+        account_id TEXT NOT NULL REFERENCES productivity_accounts(account_id) ON DELETE CASCADE,
+        resource_type TEXT NOT NULL,
+        cursor TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (account_id, resource_type)
+      );
+
+      CREATE TABLE IF NOT EXISTS personal_tasks (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL DEFAULT 'local',
+        title TEXT NOT NULL,
+        notes TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','in_progress','completed','cancelled')),
+        priority INTEGER NOT NULL DEFAULT 2 CHECK (priority BETWEEN 1 AND 5),
+        importance INTEGER NOT NULL DEFAULT 2 CHECK (importance BETWEEN 1 AND 5),
+        due_at TEXT,
+        effort_minutes INTEGER NOT NULL DEFAULT 30,
+        dependencies_json TEXT NOT NULL DEFAULT '[]',
+        reminder_at TEXT,
+        external_id TEXT,
+        revision TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS personal_tasks_status_idx ON personal_tasks(account_id, status, due_at);
+
+      CREATE TABLE IF NOT EXISTS productivity_cache (
+        cache_key TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        resource_type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        revision TEXT,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS prod_cache_account_idx ON productivity_cache(account_id, resource_type, expires_at);
+
+      CREATE TABLE IF NOT EXISTS external_mutations (
+        mutation_id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        operation TEXT NOT NULL,
+        target_hash TEXT NOT NULL,
+        certainty TEXT NOT NULL CHECK (certainty IN ('not_dispatched','dispatched','confirmed_success','confirmed_failed','partial','uncertain','cancelled_local','cancelled_remote')),
+        external_id TEXT,
+        error_message TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS ext_mut_hash_idx ON external_mutations(account_id, operation, target_hash);
+    `,
+  },
 ];
