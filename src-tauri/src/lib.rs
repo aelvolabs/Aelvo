@@ -76,12 +76,9 @@ pub fn run() {
                     }
                     "overlay" => {
                         if let Some(window) = app.get_webview_window("overlay") {
-                            if window.is_visible().unwrap_or(false) {
-                                let _ = window.hide();
-                            } else {
-                                let _ = window.show();
-                                let _ = window.set_focus();
-                            }
+                            let _ = window.close();
+                        } else {
+                            commands::ensure_and_show_overlay(app);
                         }
                     }
                     other => {
@@ -92,16 +89,36 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            // Clamp main window to the monitor work area so 125%+ scaling does not clip edges (M16-D16).
+            if let Some(window) = app.get_webview_window("main") {
+                if let Ok(Some(monitor)) = window.current_monitor() {
+                    let work = monitor.work_area();
+                    if let Ok(size) = window.outer_size() {
+                        let target_w = size.width.min(work.size.width.saturating_sub(24));
+                        let target_h = size.height.min(work.size.height.saturating_sub(24));
+                        if target_w < size.width || target_h < size.height {
+                            let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize {
+                                width: target_w,
+                                height: target_h,
+                            }));
+                            let _ = window.center();
+                        }
+                    }
+                }
+            }
+
             // Cold start: one supervised runtime owned by this shell.
             backend.start();
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                // Closing the window keeps the assistant available in the tray.
-                // Quit is explicit and stops the owned processes.
-                api.prevent_close();
-                let _ = window.hide();
+                if window.label() == "main" {
+                    // Closing the main window keeps the assistant available in the tray.
+                    // Quit is explicit and stops the owned processes.
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -114,6 +131,7 @@ pub fn run() {
             commands::desktop_capabilities,
             commands::open_data_dir,
             commands::show_overlay,
+            commands::show_main,
             commands::hide_overlay,
             commands::quit_app,
         ])

@@ -1,133 +1,257 @@
 import { useState } from "react";
+import { useRuntime } from "../context/RuntimeContext";
 import { useSettings } from "../context/SettingsContext";
-import { useDesktop } from "../desktop/DesktopContext";
-import { useWebSocket } from "../hooks/useWebSocket";
+import { useTheme } from "../context/ThemeContext";
+import { useOptionalDesktop } from "../desktop/DesktopContext";
+
+type Group = "general" | "intelligence" | "voice" | "privacy" | "about";
 
 export default function SettingsPage() {
-  const desktop = useDesktop();
-  const { config, updateConfig, resetConfig } = useSettings();
-  const { status, reconnect } = useWebSocket();
-  const [url, setUrl] = useState(config.url);
-  const [token, setToken] = useState("");
-  const [notice, setNotice] = useState<string | null>(null);
+  const { theme, setTheme } = useTheme();
+  const { config, updateConfig } = useSettings();
+  const { runtimeState, voiceState, sendCommand, emergencyStopActive, emergencyStop, resumeEmergencyStop } =
+    useRuntime();
+  const desktop = useOptionalDesktop();
+  const [group, setGroup] = useState<Group>("general");
+  const [wsUrl, setWsUrl] = useState(config.url);
 
-  const saveBrowserConfig = () => {
-    updateConfig({ url: url.trim(), ...(token.trim().length > 0 ? { token: token.trim() } : {}) });
-    setToken("");
-    setNotice("Connection settings updated for this session.");
-    reconnect();
-  };
+  const provider = runtimeState?.provider as
+    | { name?: string; model?: string; configured?: boolean; availableProviders?: Array<{ providerId: string; kind: string; enabled: boolean }> }
+    | undefined;
+  const native = runtimeState?.native as { capabilities?: { nativeWorkerVerified?: boolean } } | undefined;
 
   return (
-    <div className="flex-1 overflow-y-auto px-6 py-6 space-y-4">
-      <header>
-        <h2 className="text-xl font-extrabold text-ink">Settings</h2>
-        <p className="text-xs text-ink-muted mt-0.5">
-          Runtime connection, data location and lifecycle. Credentials and models live on their own pages.
-        </p>
-      </header>
-
-      <section className="panel max-w-3xl">
-        <h3 className="text-sm font-bold text-ink mb-3">Application</h3>
-        <dl className="space-y-2 text-xs">
-          <div className="flex justify-between gap-4">
-            <dt className="text-ink-muted">Mode</dt>
-            <dd className="text-ink">{desktop.mode === "desktop" ? "Desktop shell" : "Browser"}</dd>
-          </div>
-          <div className="flex justify-between gap-4">
-            <dt className="text-ink-muted">Bridge status</dt>
-            <dd className="text-ink">{status}</dd>
-          </div>
-          <div className="flex justify-between gap-4">
-            <dt className="text-ink-muted">Runtime</dt>
-            <dd className="text-ink">{desktop.status?.state ?? "browser-managed"}</dd>
-          </div>
-          {desktop.status?.paths && (
-            <>
-              <div className="flex justify-between gap-4">
-                <dt className="text-ink-muted">Data directory</dt>
-                <dd className="text-ink font-mono text-[11px] text-right break-all">
-                  {desktop.status.paths.data_dir}
-                </dd>
-              </div>
-              <div className="flex justify-between gap-4">
-                <dt className="text-ink-muted">Workspace</dt>
-                <dd className="text-ink font-mono text-[11px] text-right break-all">
-                  {desktop.status.paths.workspace}
-                </dd>
-              </div>
-            </>
-          )}
-        </dl>
-        {desktop.mode === "desktop" && (
-          <div className="flex gap-2 mt-4">
-            <button className="btn-ghost !py-1.5 !px-3 text-xs" onClick={() => void desktop.openDataDir()}>
-              Open data folder
-            </button>
-            <button
-              className="btn-ghost !py-1.5 !px-3 text-xs text-rose-600"
-              onClick={() => void desktop.quit()}
-            >
-              Quit AELVO
-            </button>
-          </div>
-        )}
-      </section>
-
-      {desktop.mode === "browser" && (
-        <section className="panel max-w-3xl">
-          <h3 className="text-sm font-bold text-ink mb-1">Bridge connection</h3>
-          <p className="text-[11px] text-ink-muted mb-3 leading-relaxed">
-            The token is kept in session storage for the current tab only. In the desktop
-            application it is supplied by the shell over IPC and never stored here.
+    <div className="h-full overflow-y-auto px-4 sm:px-6 py-6">
+      <div className="max-w-3xl mx-auto space-y-6">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">Settings</h1>
+          <p className="text-xs mt-0.5" style={{ color: "var(--text-secondary)" }}>
+            Appearance, intelligence providers, voice privacy, and runtime diagnostics.
           </p>
-          <label className="block text-[11px] text-ink-muted">
-            WebSocket URL
-            <input
-              className="input-field text-sm font-mono mt-1"
-              value={url}
-              onChange={(event) => setUrl(event.target.value)}
-              placeholder="ws://127.0.0.1:4317"
-            />
-          </label>
-          <label className="block text-[11px] text-ink-muted mt-3">
-            Bridge token
-            <input
-              type="password"
-              className="input-field text-sm font-mono mt-1"
-              value={token}
-              onChange={(event) => setToken(event.target.value)}
-              placeholder={config.token ? "token already set for this tab" : "paste token"}
-            />
-          </label>
-          <div className="flex gap-2 mt-4">
-            <button className="btn-primary !py-2 !px-4 text-xs" onClick={saveBrowserConfig}>
-              Apply
-            </button>
+        </div>
+
+        <div className="flex flex-wrap gap-1.5 border-b pb-2" style={{ borderColor: "var(--border-subtle)" }}>
+          {(
+            [
+              ["general", "General"],
+              ["intelligence", "Intelligence"],
+              ["voice", "Voice"],
+              ["privacy", "Privacy & Security"],
+              ["about", "About & Diagnostics"],
+            ] as const
+          ).map(([id, label]) => (
             <button
-              className="btn-ghost !py-2 !px-4 text-xs"
-              onClick={() => {
-                resetConfig();
-                setUrl("ws://127.0.0.1:4317");
-                setNotice("Settings reset.");
+              key={id}
+              type="button"
+              onClick={() => setGroup(id)}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium"
+              style={{
+                backgroundColor: group === id ? "var(--accent-soft)" : "transparent",
+                color: group === id ? "var(--text-primary)" : "var(--text-secondary)",
               }}
             >
-              Reset
+              {label}
             </button>
-          </div>
-          {notice && <p className="text-[11px] text-brand-deep mt-2">{notice}</p>}
-        </section>
-      )}
+          ))}
+        </div>
 
-      <section className="panel max-w-3xl">
-        <h3 className="text-sm font-bold text-ink mb-2">Honest boundaries</h3>
-        <ul className="text-[11px] text-ink-muted space-y-1 list-disc pl-4">
-          <li>Closing the desktop window hides it to the tray; Quit is explicit and stops owned processes.</li>
-          <li>Automatic updates remain disabled until signed release infrastructure is configured.</li>
-          <li>Microphone, screen capture and wake-word standby are never enabled automatically.</li>
-          <li>External accounts require explicit authorization and a configured OAuth client.</li>
-        </ul>
-      </section>
+        {group === "general" && (
+          <div
+            className="rounded-xl border p-5 space-y-4"
+            style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-subtle)" }}
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <div className="text-sm font-medium">Appearance</div>
+                <div className="text-xs" style={{ color: "var(--text-muted)" }}>
+                  Choose dark or light theme.
+                </div>
+              </div>
+              <div className="flex gap-1.5">
+                {(["dark", "light"] as const).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => setTheme(t)}
+                    className="px-3 py-1 rounded-lg text-xs font-medium border capitalize"
+                    style={{
+                      borderColor: theme === t ? "var(--accent)" : "var(--border-subtle)",
+                      backgroundColor: theme === t ? "var(--accent-soft)" : "transparent",
+                    }}
+                  >
+                    {t}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="pt-3 border-t space-y-2" style={{ borderColor: "var(--border-subtle)" }}>
+              <label className="block text-xs font-medium">Local Bridge WebSocket URL</label>
+              <div className="flex gap-2">
+                <input
+                  value={wsUrl}
+                  onChange={(e) => setWsUrl(e.target.value)}
+                  className="flex-1 rounded-lg border px-3 py-1.5 text-xs bg-transparent"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                />
+                <button
+                  type="button"
+                  onClick={() => updateConfig({ url: wsUrl.trim() })}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold"
+                  style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+                >
+                  Save
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {group === "intelligence" && (
+          <div
+            className="rounded-xl border p-5 space-y-3"
+            style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-subtle)" }}
+          >
+            <div className="text-sm font-medium">Active Provider</div>
+            <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
+              {provider?.configured
+                ? `${provider.name} · ${provider.model} (credentials stored securely in OS keychain/DPAPI)`
+                : "No cloud provider active. Local tasks, memory, and workspace tools work offline; set GEMINI_API_KEY via `aelvo credentials set gemini_api_key`."}
+            </p>
+            {provider?.availableProviders && provider.availableProviders.length > 0 && (
+              <div className="pt-2 space-y-1.5">
+                <div className="text-xs font-medium" style={{ color: "var(--text-muted)" }}>
+                  Configured SDK Providers
+                </div>
+                {provider.availableProviders.map((p) => (
+                  <div
+                    key={p.providerId}
+                    className="flex items-center justify-between text-xs px-3 py-2 rounded-lg border"
+                    style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-elevated)" }}
+                  >
+                    <span>
+                      {p.providerId} ({p.kind})
+                    </span>
+                    <span style={{ color: p.enabled ? "var(--success)" : "var(--text-muted)" }}>
+                      {p.enabled ? "Enabled" : "Disabled"}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {group === "voice" && (
+          <div
+            className="rounded-xl border p-5 space-y-3 text-xs"
+            style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-subtle)" }}
+          >
+            <div className="text-sm font-medium">Voice & Wake-Word Status</div>
+            <p style={{ color: "var(--text-secondary)" }}>
+              State: <strong>{String(voiceState?.state ?? "idle")}</strong> · Native Speech-to-Speech via Gemini Live SDK
+            </p>
+            <p style={{ color: "var(--text-muted)" }}>
+              Wake-word (&quot;Hey AELVO&quot;) is disabled because no custom ONNX keyword model is bundled. Manual activation and global shortcuts remain available.
+            </p>
+          </div>
+        )}
+
+        {group === "privacy" && (
+          <div
+            className="rounded-xl border p-5 space-y-4 text-xs"
+            style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-subtle)" }}
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <div className="text-sm font-medium">Emergency Stop</div>
+                <div style={{ color: "var(--text-muted)" }}>
+                  Immediately halts active runs, voice sessions, and background executions.
+                </div>
+              </div>
+              {emergencyStopActive ? (
+                <button
+                  type="button"
+                  onClick={resumeEmergencyStop}
+                  className="px-3 py-1.5 rounded-lg font-semibold border"
+                  style={{ borderColor: "var(--border-strong)" }}
+                >
+                  Resume operations
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={emergencyStop}
+                  className="px-3 py-1.5 rounded-lg font-semibold"
+                  style={{ backgroundColor: "var(--danger)", color: "#fff" }}
+                >
+                  Activate Emergency Stop
+                </button>
+              )}
+            </div>
+
+            <div className="pt-3 border-t flex items-center justify-between" style={{ borderColor: "var(--border-subtle)" }}>
+              <div>
+                <div className="text-sm font-medium">Microphone Privacy Gate</div>
+                <div style={{ color: "var(--text-muted)" }}>
+                  Explicitly allow or revoke microphone capture for native voice.
+                </div>
+              </div>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => sendCommand("voice.privacy", { microphoneAllowed: true })}
+                  className="px-2.5 py-1 rounded border hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                >
+                  Allow
+                </button>
+                <button
+                  type="button"
+                  onClick={() => sendCommand("voice.privacy", { microphoneAllowed: false })}
+                  className="px-2.5 py-1 rounded border hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                >
+                  Revoke
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {group === "about" && (
+          <div
+            className="rounded-xl border p-5 space-y-3 text-xs"
+            style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-subtle)" }}
+          >
+            <div className="text-sm font-medium">AELVO v3.0.0 (Windows Internal Alpha)</div>
+            <div style={{ color: "var(--text-secondary)" }}>
+              Native worker: {native?.capabilities?.nativeWorkerVerified ? "Verified" : "Unavailable"} · Desktop shell:{" "}
+              {desktop?.mode === "desktop" ? desktop.status?.state ?? "active" : "Browser mode"}
+            </div>
+            {desktop?.mode === "desktop" && (
+              <div className="flex gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => void desktop.restart()}
+                  className="px-3 py-1.5 rounded-lg border hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                >
+                  Restart runtime
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void desktop.openDataDir()}
+                  className="px-3 py-1.5 rounded-lg border hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                >
+                  Open data folder
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

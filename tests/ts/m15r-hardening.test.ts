@@ -208,6 +208,29 @@ describe("M15R-D01 — OIDC id_token verification", () => {
     ).toThrow(/HTTPS/i);
   });
 
+  it("M17-D07: rejects ES256 id_token when JWKS key curve is not P-256", async () => {
+    const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "secp384r1" });
+    const p384Jwk = {
+      ...(publicKey.export({ format: "jwk" }) as Record<string, unknown>),
+      kid: "ec-384",
+      use: "sig",
+    };
+    expect(p384Jwk["crv"]).toBe("P-384");
+    const verifier = new IdTokenVerifier({
+      jwksUrl: "https://accounts.example/jwks.json",
+      issuers: [ISSUER],
+      audience: AUDIENCE,
+      algorithms: ["ES256"],
+      fetchFn: (async () =>
+        new Response(JSON.stringify({ keys: [p384Jwk] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch,
+    });
+    const token = signJwt(claims(), privateKey, { alg: "ES256", kid: "ec-384" });
+    await expect(verifier.verify(token)).rejects.toThrow(/No trusted JWKS key/i);
+  });
+
   it("fails closed when the token endpoint returns an id_token without a verifier", async () => {
     const { privateKey, jwk } = rsaKey("key-1");
     const pkce = createPkceAuthorizationRequest({
@@ -263,10 +286,14 @@ describe("M15R-D01 — OIDC id_token verification", () => {
 
 class ToggleFailBackend extends MemoryCredentialBackend implements CredentialBackend {
   failRefreshWrites = false;
+  failAccessWrites = false;
 
   override async write(name: string, secret: string): Promise<void> {
     if (this.failRefreshWrites && name.endsWith(".refresh")) {
       throw new Error("credential store unavailable");
+    }
+    if (this.failAccessWrites && name.endsWith(".access")) {
+      throw new Error("access token write unavailable");
     }
     return super.write(name, secret);
   }
@@ -458,6 +485,59 @@ describe("M15R-D02 — serialized refresh rotation persistence", () => {
       release?.();
       await expect(pending).rejects.toThrow(/revoked/i);
       expect(await app.credentials.find(oauthAccessCredentialName("acct-revoke"))).toBeUndefined();
+    } finally {
+      app.close();
+    }
+  });
+
+  it("M17-D08: reconciles rotation_generation when access-token write fails after refresh-token rotation", async () => {
+    const backend = new ToggleFailBackend();
+    const { app } = await createApp(backend);
+    try {
+      let seq = 0;
+      const tokenServer = await startTokenServer(() => {
+        seq += 1;
+        return {
+          access_token: `access-token-gen-${seq}`,
+          refresh_token: `refresh-token-gen-${seq}`,
+          expires_in: 3600,
+        };
+      });
+      app.productivity.accounts.registerAccount({
+        accountId: "acct-access-fail",
+        provider: "google",
+        displayName: "Access failure",
+        credentialRef: oauthAccessCredentialName("acct-access-fail"),
+      });
+      const store = new OAuthTokenStore(app.db, app.credentials, new OAuthPkceClient(), () => ({
+        tokenEndpoint: `http://127.0.0.1:${tokenServer.port}/token`,
+        clientId: AUDIENCE,
+        issuer: ISSUER,
+      }));
+      await store.save("acct-access-fail", {
+        accessToken: "access-token-initial",
+        refreshToken: "refresh-token-initial",
+      });
+
+      backend.failAccessWrites = true;
+      await expect(store.refresh("acct-access-fail")).rejects.toThrow(/Access token could not be persisted/i);
+
+      // Rotated refresh token is persisted; DB generation matches (2), and no secret is stored in SQLite.
+      expect(await app.credentials.find(oauthRefreshCredentialName("acct-access-fail"))).toBe("refresh-token-gen-1");
+      const row = app.db.get<{ rotation_generation: number; credential_ref: string }>(
+        `SELECT rotation_generation, credential_ref FROM productivity_accounts WHERE account_id = ?`,
+        ["acct-access-fail"],
+      );
+      expect(row?.rotation_generation).toBe(2);
+      expect(row?.credential_ref).not.toContain("refresh-token-gen-1");
+
+      // Restart recovery leaves account usable and subsequent refresh uses the rotated refresh token.
+      backend.failAccessWrites = false;
+      const recovery = store.recoverAfterRestart();
+      expect(recovery.requiringReauthorization).toBe(0);
+      const next = await store.refresh("acct-access-fail");
+      expect(next.generation).toBe(3);
+      expect(tokenServer.calls[1]).toContain("refresh-token-gen-1");
     } finally {
       app.close();
     }

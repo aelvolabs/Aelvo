@@ -1,66 +1,101 @@
-import { Link } from "react-router-dom";
-import { useDesktop } from "../desktop/DesktopContext";
+import { useState } from "react";
+import { useRuntime } from "../context/RuntimeContext";
+import { AelvoMark } from "../components/Icons";
 
-/**
- * Short first-run orientation. It reports real state and links to the actual
- * configuration pages; it never enables the microphone, screen capture,
- * wake-word standby or background monitoring on its own.
- */
 export default function WelcomePage({ onDone }: { onDone: () => void }) {
-  const desktop = useDesktop();
-  const paths = desktop.status?.paths;
+  const { status, runtimeState } = useRuntime();
+  const [step, setStep] = useState(0);
+  const provider = runtimeState?.provider as { configured?: boolean; model?: string; name?: string } | undefined;
+
+  const steps = [
+    {
+      title: "Welcome to AELVO",
+      body: "Your local-first personal AI companion for conversation, voice, tasks, and governed computer assistance.",
+    },
+    {
+      title: "Intelligence & Connectivity",
+      body: provider?.configured
+        ? `Provider ready: ${provider.model ?? provider.name}. Credentials remain in your OS secure store.`
+        : "No cloud API key is configured yet. You can skip this step and use local tasks, memory, and workspace tools immediately, or configure a key later in Settings.",
+    },
+    {
+      title: "Privacy by Default",
+      body: "Microphone capture, wake-word standby, and screen observation stay disabled until you explicitly activate them. Destructive actions always ask for your approval.",
+    },
+  ];
+
+  const current = steps[step]!;
 
   return (
-    <div className="min-h-screen bg-brand-cream flex items-center justify-center px-6 py-10">
-      <div className="panel max-w-2xl w-full">
-        <h1 className="text-2xl font-extrabold text-ink">Welcome to AELVO</h1>
-        <p className="text-sm text-ink-muted mt-1">
-          A local-first assistant. Nothing external is connected until you authorize it.
-        </p>
+    <div
+      className="min-h-screen flex items-center justify-center px-4"
+      style={{ backgroundColor: "var(--bg-canvas)", color: "var(--text-primary)" }}
+    >
+      <div
+        className="w-full max-w-md rounded-2xl border p-7 space-y-6"
+        style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-subtle)" }}
+      >
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <AelvoMark size={22} />
+            <span className="text-sm font-semibold">AELVO</span>
+          </div>
+          <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+            Step {step + 1} of {steps.length}
+          </span>
+        </div>
 
-        <ol className="mt-5 space-y-3 text-sm">
-          <li className="rounded-xl border border-surface-border px-4 py-3">
-            <div className="font-semibold text-ink">1. Data location</div>
-            <div className="text-[11px] font-mono text-ink-muted break-all mt-1">
-              {paths?.data_dir ?? "Browser mode — the backend uses its configured data directory."}
-            </div>
-            <div className="text-[11px] text-ink-muted mt-1">
-              An existing AELVO database is reused, never overwritten or silently relocated.
-            </div>
-          </li>
-          <li className="rounded-xl border border-surface-border px-4 py-3">
-            <div className="font-semibold text-ink">2. Runtime</div>
-            <div className="text-xs text-ink-muted mt-1">
-              {desktop.mode === "desktop"
-                ? `Desktop runtime: ${desktop.status?.state ?? "starting"}${desktop.status?.error ? ` — ${desktop.status.error}` : ""}`
-                : "Browser mode: run aelvo serve and paste the bridge token in Settings."}
-            </div>
-          </li>
-          <li className="rounded-xl border border-surface-border px-4 py-3">
-            <div className="font-semibold text-ink">3. Intelligence provider</div>
-            <p className="text-xs text-ink-muted mt-1">
-              Add or verify a provider key on <Link className="text-brand-deep underline" to="/providers">Providers</Link>.
-              AELVO stays usable for local tasks and reminders without one.
-            </p>
-          </li>
-          <li className="rounded-xl border border-surface-border px-4 py-3">
-            <div className="font-semibold text-ink">4. Voice, privacy and background work</div>
-            <p className="text-xs text-ink-muted mt-1">
-              Microphone, screen capture, wake-word standby, tray background work and external accounts are
-              all off by default. Review them in <Link className="text-brand-deep underline" to="/settings">Settings</Link>{" "}
-              and <Link className="text-brand-deep underline" to="/desktop">Desktop</Link>.
-            </p>
-          </li>
-        </ol>
+        <div className="space-y-2">
+          <h1 className="text-xl font-semibold tracking-tight">{current.title}</h1>
+          <p className="text-sm leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+            {current.body}
+          </p>
+          <p className="text-xs pt-1" style={{ color: "var(--text-muted)" }}>
+            Runtime status: {status === "connected" ? "Connected" : "Starting…"}
+          </p>
+        </div>
 
-        <div className="flex items-center gap-3 mt-6">
-          <button className="btn-primary !py-2 !px-5 text-sm" onClick={onDone}>
-            Continue
-          </button>
-          <button className="btn-ghost !py-2 !px-4 text-xs" onClick={onDone}>
+        <div className="flex items-center justify-between pt-2">
+          <button
+            type="button"
+            onClick={onDone}
+            className="text-xs hover:underline"
+            style={{ color: "var(--text-muted)" }}
+          >
             Skip setup
           </button>
-          <span className="text-[11px] text-ink-muted ml-auto">You can change everything later.</span>
+
+          <div className="flex gap-2">
+            {step > 0 && (
+              <button
+                type="button"
+                onClick={() => setStep((s) => s - 1)}
+                className="px-3.5 py-2 rounded-lg text-xs font-medium border hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                Back
+              </button>
+            )}
+            {step < steps.length - 1 ? (
+              <button
+                type="button"
+                onClick={() => setStep((s) => s + 1)}
+                className="px-4 py-2 rounded-lg text-xs font-semibold"
+                style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+              >
+                Continue
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onDone}
+                className="px-4 py-2 rounded-lg text-xs font-semibold"
+                style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+              >
+                Start using AELVO
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

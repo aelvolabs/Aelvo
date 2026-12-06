@@ -1,22 +1,31 @@
-import React from "react";
+import React, { Suspense, lazy } from "react";
 import ReactDOM from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
-import { SettingsProvider } from "./context/SettingsContext";
-import { DesktopProvider } from "./desktop/DesktopContext";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import App from "./App";
-import OverlayApp from "./desktop/OverlayApp";
+import { RuntimeProvider } from "./context/RuntimeContext";
+import { SettingsProvider } from "./context/SettingsContext";
+import { ThemeProvider } from "./context/ThemeContext";
+import { DesktopProvider } from "./desktop/DesktopContext";
 import "./index.css";
 
-const overlay = new URLSearchParams(window.location.search).get("view") === "overlay";
+const App = lazy(() => import("./App"));
+const OverlayApp = lazy(() => import("./desktop/OverlayApp"));
+
+const isOverlay = new URLSearchParams(window.location.search).get("view") === "overlay";
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <ErrorBoundary>
       <BrowserRouter>
-        <SettingsProvider>
-          <DesktopProvider>{overlay ? <OverlayApp /> : <App />}</DesktopProvider>
-        </SettingsProvider>
+        <ThemeProvider>
+          <SettingsProvider>
+            <DesktopProvider>
+              <RuntimeProvider>
+                <Suspense fallback={null}>{isOverlay ? <OverlayApp /> : <App />}</Suspense>
+              </RuntimeProvider>
+            </DesktopProvider>
+          </SettingsProvider>
+        </ThemeProvider>
       </BrowserRouter>
     </ErrorBoundary>
   </React.StrictMode>,

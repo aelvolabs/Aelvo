@@ -2,6 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Least-privilege capability for the AELVO main window. No shell, filesystem, HTTP or process permissions are granted to the WebView; all privileged work is performed by the Rust shell or the governed TypeScript runtime.",
-  "windows": ["main", "overlay"],
+  "windows": ["main"],
   "permissions": ["core:default"]
 }

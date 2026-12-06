@@ -76,9 +76,38 @@ pub fn open_data_dir(state: State<'_, AppState>) -> Result<(), String> {
     result.map(|_| ()).map_err(|error| error.to_string())
 }
 
+pub fn ensure_and_show_overlay(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("overlay") {
+        let _ = window.show();
+        let _ = window.set_focus();
+        return;
+    }
+    let url = tauri::WebviewUrl::App("index.html?view=overlay".into());
+    if let Ok(window) = tauri::WebviewWindowBuilder::new(app, "overlay", url)
+        .title("AELVO overlay")
+        .inner_size(360.0, 210.0)
+        .min_inner_size(320.0, 180.0)
+        .resizable(false)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .shadow(true)
+        .visible(true)
+        .build()
+    {
+        let _ = window.set_focus();
+    }
+}
+
 #[tauri::command]
 pub fn show_overlay(app: AppHandle) {
-    if let Some(window) = app.get_webview_window("overlay") {
+    ensure_and_show_overlay(&app);
+}
+
+#[tauri::command]
+pub fn show_main(app: AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.set_focus();
     }
@@ -87,7 +116,7 @@ pub fn show_overlay(app: AppHandle) {
 #[tauri::command]
 pub fn hide_overlay(app: AppHandle) {
     if let Some(window) = app.get_webview_window("overlay") {
-        let _ = window.hide();
+        let _ = window.close();
     }
 }
 

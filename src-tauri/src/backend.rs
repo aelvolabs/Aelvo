@@ -587,6 +587,20 @@ pub fn acquire_instance_lock(data_dir: &Path) -> Result<InstanceLock, String> {
     })
 }
 
+/// Copy the runtime log tail for diagnostics without exposing it wholesale.
+pub fn read_log_tail(path: &str, max_bytes: usize) -> String {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(_) => return String::new(),
+    };
+    let mut buffer = Vec::new();
+    if file.read_to_end(&mut buffer).is_err() {
+        return String::new();
+    }
+    let start = buffer.len().saturating_sub(max_bytes);
+    String::from_utf8_lossy(&buffer[start..]).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -637,18 +651,4 @@ mod tests {
         assert!(read_runtime_info(&dir.display().to_string(), 4243).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
-}
-
-/// Copy the runtime log tail for diagnostics without exposing it wholesale.
-pub fn read_log_tail(path: &str, max_bytes: usize) -> String {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(_) => return String::new(),
-    };
-    let mut buffer = Vec::new();
-    if file.read_to_end(&mut buffer).is_err() {
-        return String::new();
-    }
-    let start = buffer.len().saturating_sub(max_bytes);
-    String::from_utf8_lossy(&buffer[start..]).to_string()
 }

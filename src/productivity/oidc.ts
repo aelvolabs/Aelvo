@@ -118,7 +118,7 @@ function hashFor(alg: IdTokenAlgorithm): { hash: string; padding?: number; saltL
 
 function keyMatchesAlgorithm(jwk: Record<string, unknown>, alg: IdTokenAlgorithm): boolean {
   const kty = jwk["kty"];
-  if (alg.startsWith("ES")) return kty === "EC";
+  if (alg === "ES256") return kty === "EC" && jwk["crv"] === "P-256";
   return kty === "RSA";
 }
 

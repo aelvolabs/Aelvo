@@ -1,6 +1,8 @@
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { userInfo } from "node:os";
 import { join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import {
@@ -118,6 +120,19 @@ export async function startBridge(options: BridgeOptions): Promise<BridgeHandle>
     const tokenPath = join(options.dataDir, "bridge-token");
     mkdirSync(options.dataDir, { recursive: true });
     writeFileSync(tokenPath, primaryToken, { encoding: "utf8", mode: 0o600 });
+    if (process.platform === "win32") {
+      try {
+        const username = userInfo().username;
+        if (username) {
+          execFileSync("icacls", [tokenPath, "/inheritance:r", "/grant:r", `${username}:(F)`], {
+            stdio: "ignore",
+            windowsHide: true,
+          });
+        }
+      } catch {
+        // Best-effort ACL tightening; %LOCALAPPDATA% already restricts to user + SYSTEM/Admins.
+      }
+    }
     try {
       chmodSync(tokenPath, 0o600);
     } catch {

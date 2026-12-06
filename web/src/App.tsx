@@ -1,35 +1,38 @@
-import { useEffect, useState } from "react";
-import { Routes, Route } from "react-router-dom";
-import { useWebSocket } from "./hooks/useWebSocket";
+import { Suspense, lazy, useEffect, useState } from "react";
+import { Navigate, Route, Routes } from "react-router-dom";
 import { Layout } from "./components/Layout";
+import { useRuntime } from "./context/RuntimeContext";
 import { useDesktop } from "./desktop/DesktopContext";
-import DashboardPage from "./pages/DashboardPage";
-import TasksPage from "./pages/TasksPage";
-import KnowledgePage from "./pages/KnowledgePage";
-import AgentsPage from "./pages/AgentsPage";
-import ProvidersPage from "./pages/ProvidersPage";
-import ChatPage from "./pages/ChatPage";
-import FilesPage from "./pages/FilesPage";
-import DesktopPage from "./pages/DesktopPage";
-import ProductivityPage from "./pages/ProductivityPage";
-import SettingsPage from "./pages/SettingsPage";
+import AssistantPage from "./pages/AssistantPage";
 import WelcomePage from "./pages/WelcomePage";
 
-const ONBOARDED_KEY = "aelvo_onboarded_v1";
+const VoicePage = lazy(() => import("./pages/VoicePage"));
+const TasksPage = lazy(() => import("./pages/TasksPage"));
+const MemoryPage = lazy(() => import("./pages/MemoryPage"));
+const IntegrationsPage = lazy(() => import("./pages/IntegrationsPage"));
+const SettingsPage = lazy(() => import("./pages/SettingsPage"));
+
+const ONBOARDED_KEY = "aelvo_onboarded_v2";
+
+function RouteFallback() {
+  return (
+    <div className="h-full flex items-center justify-center text-xs" style={{ color: "var(--text-muted)" }}>
+      Loading…
+    </div>
+  );
+}
 
 export default function App() {
-  const { status, events, sendCommand } = useWebSocket();
+  const { sendCommand } = useRuntime();
   const desktop = useDesktop();
   const [onboarded, setOnboarded] = useState(() => {
     try {
-      return localStorage.getItem(ONBOARDED_KEY) === "1";
+      return localStorage.getItem(ONBOARDED_KEY) === "1" || localStorage.getItem("aelvo_onboarded_v1") === "1";
     } catch {
       return false;
     }
   });
 
-  // Tray actions are executed through the authenticated bridge so every effect
-  // still passes through the same governance pipeline.
   useEffect(() => {
     const action = desktop.trayAction;
     if (!action) return;
@@ -48,7 +51,7 @@ export default function App() {
           try {
             localStorage.setItem(ONBOARDED_KEY, "1");
           } catch {
-            // Storage unavailable: continue without persisting the flag.
+            // ignore
           }
           setOnboarded(true);
         }}
@@ -57,23 +60,22 @@ export default function App() {
   }
 
   return (
-    <Layout
-      connectionStatus={status}
-      eventCount={events.length}
-    >
-      <Routes>
-        <Route path="/" element={<ChatPage />} />
-        <Route path="/dashboard" element={<DashboardPage />} />
-        <Route path="/tasks" element={<TasksPage />} />
-        <Route path="/productivity" element={<ProductivityPage />} />
-        <Route path="/knowledge" element={<KnowledgePage />} />
-        <Route path="/agents" element={<AgentsPage />} />
-        <Route path="/providers" element={<ProvidersPage />} />
-        <Route path="/files" element={<FilesPage />} />
-        <Route path="/desktop" element={<DesktopPage />} />
-        <Route path="/settings" element={<SettingsPage />} />
-        <Route path="/chat" element={<ChatPage />} />
-      </Routes>
+    <Layout>
+      <Suspense fallback={<RouteFallback />}>
+        <Routes>
+          <Route path="/" element={<AssistantPage />} />
+          <Route path="/chat" element={<AssistantPage />} />
+          <Route path="/voice" element={<VoicePage />} />
+          <Route path="/tasks" element={<TasksPage />} />
+          <Route path="/memory" element={<MemoryPage />} />
+          <Route path="/knowledge" element={<Navigate to="/memory" replace />} />
+          <Route path="/integrations" element={<IntegrationsPage />} />
+          <Route path="/productivity" element={<Navigate to="/tasks" replace />} />
+          <Route path="/providers" element={<Navigate to="/settings" replace />} />
+          <Route path="/settings" element={<SettingsPage />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </Suspense>
     </Layout>
   );
 }

@@ -269,8 +269,18 @@ export class OAuthTokenStore {
           ...(expiresAt === undefined ? {} : { expiresAt }),
         });
       } catch (error) {
-        // The rotated refresh token is already stored; surface a recoverable
-        // error instead of reporting a clean rotation.
+        // The rotated refresh token is already stored; advance the generation
+        // so restart recovery and future refreshes reconcile with the newer token.
+        if (rotatedRefresh !== undefined) {
+          this.generations.set(accountId, generation);
+          this.cache.delete(accountId);
+          this.db.run(
+            `UPDATE productivity_accounts
+             SET rotation_generation = ?, updated_at = ?
+             WHERE account_id = ? AND status = 'active'`,
+            [generation, nowIso(), accountId],
+          );
+        }
         throw new AelvoError("CREDENTIAL_STORE_UNAVAILABLE", "Access token could not be persisted", {
           cause: error,
         });

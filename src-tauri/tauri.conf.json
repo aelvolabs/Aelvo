@@ -12,29 +12,13 @@
       {
         "label": "main",
         "title": "AELVO",
-        "width": 1280,
-        "height": 840,
-        "minWidth": 940,
-        "minHeight": 620,
+        "width": 1200,
+        "height": 800,
+        "minWidth": 900,
+        "minHeight": 600,
         "resizable": true,
         "visible": true,
         "center": true
-      },
-      {
-        "label": "overlay",
-        "title": "AELVO overlay",
-        "url": "index.html?view=overlay",
-        "width": 380,
-        "height": 236,
-        "minWidth": 320,
-        "minHeight": 200,
-        "resizable": false,
-        "visible": false,
-        "decorations": false,
-        "transparent": true,
-        "alwaysOnTop": true,
-        "skipTaskbar": true,
-        "shadow": true
       }
     ],
     "security": {
