@@ -58,6 +58,9 @@
     "!**/*.map",
     "!**/*.test.js"
   ],
+  "overrides": {
+    "cross-spawn": "7.1.2"
+  },
   "dependencies": {
     "@aelvo/sdk": "^0.1.0",
     "@google/genai": "^1.52.0",
@@ -67,6 +70,7 @@
     "zod": "^4.1.12"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "2.13.0",
     "@types/node": "^24.10.1",
     "@types/ws": "^8.18.1",
     "typescript": "^5.9.3",

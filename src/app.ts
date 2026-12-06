@@ -43,7 +43,17 @@ import { PerceptionEngine } from "./perception/engine.js";
 import { createOsTools } from "./tools/os/tools.js";
 import { createPerceptionTools } from "./tools/perception/tools.js";
 import { ProductivityService } from "./productivity/service.js";
+import type { LocalProductivityAdapter } from "./productivity/providers.js";
 import { createProductivityTools } from "./tools/productivity/tools.js";
+import { OAuthPkceClient } from "./productivity/accounts.js";
+import { AccountConnector, type ConnectionResult } from "./productivity/connect.js";
+import {
+  googleOAuthConfiguration,
+  microsoftOAuthConfiguration,
+  type ProviderOAuthConfiguration,
+} from "./productivity/oauth-providers.js";
+import { ProductivityReminderService } from "./productivity/reminders.js";
+import { OAuthTokenStore } from "./productivity/token-store.js";
 import {
   createStdioWorkerTransport,
   NativeWorkerBridge,
@@ -146,6 +156,9 @@ export class AelvoApplication {
   readonly perception: PerceptionEngine;
   readonly voice: VoiceSessionController;
   readonly productivity: ProductivityService;
+  readonly oauthTokens: OAuthTokenStore;
+  readonly reminders: ProductivityReminderService;
+  readonly accountConnector: AccountConnector;
 
   get providerCredentialSource(): ProviderCredentialSource {
     return this._providerCredentialSource;
@@ -417,7 +430,45 @@ export class AelvoApplication {
       this.registry.register(tool);
     }
     this.productivity = new ProductivityService(this.db, this.credentials, this.paths);
-    for (const tool of createProductivityTools({ productivity: this.productivity, memory: this.memory })) {
+    const pkceClient = new OAuthPkceClient();
+    this.oauthTokens = new OAuthTokenStore(
+      this.db,
+      this.credentials,
+      pkceClient,
+      (_accountId, provider) => {
+        const configuration = this.oauthConfigurationFor(provider);
+        if (configuration === undefined) return undefined;
+        return {
+          tokenEndpoint: configuration.tokenEndpoint,
+          clientId: configuration.clientId,
+          issuer: configuration.issuers[0] ?? "",
+        };
+      },
+    );
+    this.reminders = new ProductivityReminderService({
+      db: this.db,
+      objectives: this.objectives,
+      notifications: this.notifications,
+      local: this.productivity.local,
+      buildBriefing: (accountIds) => this.productivity.generateDailyBriefing({ accountIds }),
+    });
+    this.autonomy.setDeterministicAction((ctx) => this.reminders.handleAction(ctx));
+    this.accountConnector = new AccountConnector({
+      accounts: this.productivity.accounts,
+      tokens: this.oauthTokens,
+      oauth: pkceClient,
+    });
+    for (const tool of createProductivityTools({
+      productivity: this.productivity,
+      memory: this.memory,
+      onTaskChanged: (taskId) => {
+        try {
+          this.reminders.syncTaskReminder(taskId);
+        } catch (error) {
+          this.logger.warn({ err: error, taskId }, "Reminder schedule could not be updated");
+        }
+      },
+    })) {
       this.registry.register(tool);
     }
     this.health = new HealthMonitor();
@@ -571,6 +622,10 @@ export class AelvoApplication {
     });
     const recovery = app.tasks.recover();
     const objRecovery = app.objectives.recoverInterruptedOccurrences();
+    const tokenRecovery = app.oauthTokens.recoverAfterRestart();
+    if (tokenRecovery.requiringReauthorization > 0) {
+      logger.warn(tokenRecovery, "Productivity accounts require re-authorization after a rotation failure");
+    }
     if (
       recovery.interrupted > 0 ||
       recovery.needingReconciliation > 0 ||
@@ -580,6 +635,95 @@ export class AelvoApplication {
       logger.warn({ ...recovery, ...objRecovery }, "Recovered interrupted task/objective state from a previous process");
     }
     return app;
+  }
+
+  /**
+   * Configured OAuth endpoints for a provider, or undefined when the operator
+   * has not supplied a client id. Connection is never attempted without one.
+   */
+  oauthConfigurationFor(provider: string): ProviderOAuthConfiguration | undefined {
+    try {
+      if (provider === "google") {
+        const clientId = this.config.oauth?.googleClientId;
+        return clientId === undefined ? undefined : googleOAuthConfiguration({ clientId });
+      }
+      if (provider === "microsoft") {
+        const clientId = this.config.oauth?.microsoftClientId;
+        const tenantId = this.config.oauth?.microsoftTenantId;
+        return clientId === undefined || tenantId === undefined
+          ? undefined
+          : microsoftOAuthConfiguration({ clientId, tenantId });
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Begin an authorization-code + PKCE connection. The authorization URL is
+   * returned before the loopback callback resolves so a caller can display it.
+   * No account is registered until identity has been verified.
+   */
+  async beginAccountConnection(
+    provider: "google" | "microsoft",
+    options: {
+      readonly onAuthorizationUrl?: (url: string) => void;
+      readonly launchBrowser?: boolean;
+      readonly signal?: AbortSignal;
+    } = {},
+  ): Promise<{ readonly authorizationUrl: string; readonly completed: Promise<ConnectionResult> }> {
+    const configuration = this.oauthConfigurationFor(provider);
+    if (configuration === undefined) {
+      throw new AelvoError(
+        "CONFIG_INVALID",
+        provider === "google"
+          ? "Google account connection requires AELVO_GOOGLE_OAUTH_CLIENT_ID"
+          : "Microsoft account connection requires AELVO_MS_OAUTH_CLIENT_ID and AELVO_MS_TENANT_ID",
+      );
+    }
+    let resolveUrl: ((url: string) => void) | undefined;
+    const urlPromise = new Promise<string>((resolve) => {
+      resolveUrl = resolve;
+    });
+    const completed = this.accountConnector.connect(configuration, {
+      onAuthorizationUrl: (url) => {
+        resolveUrl?.(url);
+        options.onAuthorizationUrl?.(url);
+      },
+      ...(options.launchBrowser === undefined ? {} : { launchBrowser: options.launchBrowser }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
+    const authorizationUrl = await Promise.race([
+      urlPromise,
+      completed.then(() => {
+        throw new AelvoError("PROVIDER_AUTH", "Authorization finished before a URL was produced");
+      }),
+    ]);
+    return { authorizationUrl, completed };
+  }
+
+  async refreshAccountToken(accountId: string): Promise<{ readonly expiresAt?: string; readonly rotated: boolean }> {
+    const result = await this.oauthTokens.refresh(accountId);
+    this.productivity.accounts.invalidateAccountCache(accountId);
+    return {
+      rotated: result.rotated,
+      ...(result.accessTokenExpiresAt === undefined
+        ? {}
+        : { expiresAt: result.accessTokenExpiresAt }),
+    };
+  }
+
+  async disconnectAccount(accountId: string): Promise<{ readonly revokedRemotely: boolean }> {
+    const account = this.productivity.accounts.getAccount(accountId);
+    if (account === undefined) {
+      throw new AelvoError("TOOL_NOT_FOUND", `Unknown productivity account '${accountId}'`);
+    }
+    const configuration = this.oauthConfigurationFor(account.provider);
+    return this.accountConnector.disconnect(accountId, {
+      ...(configuration === undefined ? {} : { revocationEndpoint: configuration.revocationEndpoint }),
+      ...(configuration === undefined ? {} : { clientId: configuration.clientId }),
+    });
   }
 
   async startRun(input: string, hooks: RunHooks = {}, sessionId?: string): Promise<RunResult> {
@@ -624,6 +768,37 @@ export class AelvoApplication {
 
   searchMemory(query: string, limit = 10): ReturnType<MemoryService["search"]> {
     return this.memory.search(query, limit);
+  }
+
+  /** Local productivity state for the desktop UI. No external account is read. */
+  productivityTasks(): {
+    tasks: ReturnType<LocalProductivityAdapter["listTasks"]>;
+    reminders: ReturnType<ProductivityReminderService["listBindings"]>;
+  } {
+    return {
+      tasks: this.productivity.local.listTasks("local"),
+      reminders: this.reminders.listBindings(),
+    };
+  }
+
+  /** Create a local task and immediately bind any reminder to the M08 scheduler. */
+  createProductivityTask(input: {
+    readonly title: string;
+    readonly notes?: string;
+    readonly dueAt?: string;
+    readonly reminderAt?: string;
+  }): ReturnType<LocalProductivityAdapter["createTask"]> {
+    const task = this.productivity.local.createTask(input);
+    if (task.reminderAt !== undefined) {
+      this.reminders.syncTaskRecord(task);
+    }
+    return task;
+  }
+
+  completeProductivityTask(taskId: string): ReturnType<LocalProductivityAdapter["completeTask"]> {
+    const task = this.productivity.local.completeTask(taskId);
+    this.reminders.syncTaskRecord(task);
+    return task;
   }
 
   subscribe(listener: (event: RuntimeEvent) => void): () => void {
@@ -688,9 +863,22 @@ export class AelvoApplication {
         accounts: this.productivity.accounts.listAccounts().map((a) => ({
           accountId: a.accountId,
           provider: a.provider,
+          displayName: a.displayName,
           status: a.status,
+          scopes: a.scopes,
+          capabilities: a.capabilities,
+          ...(a.tokenExpiresAt === undefined ? {} : { tokenExpiresAt: a.tokenExpiresAt }),
+          ...(a.lastVerifiedAt === undefined ? {} : { lastVerifiedAt: a.lastVerifiedAt }),
         })),
         pendingPersonalTasks: this.productivity.local.listTasks("local", "pending").length,
+        tasks: this.productivity.local.listTasks("local").slice(0, 100),
+        reminders: this.reminders.listBindings(),
+        oauthConfigured: {
+          google: this.config.oauth?.googleClientId !== undefined,
+          microsoft:
+            this.config.oauth?.microsoftClientId !== undefined &&
+            this.config.oauth?.microsoftTenantId !== undefined,
+        },
       },
       toolExecution: this.executor.stats(),
       recovery: this.recovery.stats(),

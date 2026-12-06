@@ -1,13 +1,13 @@
+use serde_json::json;
 use std::collections::HashMap;
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
-use serde_json::json;
 
-use crate::{Request, RunResult, audit::Auditor, fs_jail::FsJail, policy::PolicyEngine};
 use crate::resource::{self, Limits, ResourceGovernorImpl, ResourceKind};
+use crate::{audit::Auditor, fs_jail::FsJail, policy::PolicyEngine, Request, RunResult};
 
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 const HARD_MAX_OUTPUT_BYTES: usize = 10 * 1024 * 1024;
@@ -106,7 +106,11 @@ fn build_safe_child_env(extra: Option<&HashMap<String, String>>) -> Vec<(String,
     }
     if let Some(caller_env) = extra {
         for (k, v) in caller_env {
-            if !k.trim().is_empty() && !k.contains('\0') && !v.contains('\0') && !is_secret_env_key(k) {
+            if !k.trim().is_empty()
+                && !k.contains('\0')
+                && !v.contains('\0')
+                && !is_secret_env_key(k)
+            {
                 env_map.insert(k.clone(), v.clone());
             }
         }
@@ -120,7 +124,10 @@ struct PipeCapture {
     total_bytes: usize,
 }
 
-fn read_bounded_pipe<R: Read + Send + 'static>(mut reader: R, max_bytes: usize) -> thread::JoinHandle<PipeCapture> {
+fn read_bounded_pipe<R: Read + Send + 'static>(
+    mut reader: R,
+    max_bytes: usize,
+) -> thread::JoinHandle<PipeCapture> {
     thread::spawn(move || {
         let mut kept: Vec<u8> = Vec::with_capacity(max_bytes.min(64 * 1024));
         let mut truncated = false;
@@ -181,10 +188,14 @@ pub fn execute_process(
     let args: Vec<String> = match req.params.get("args") {
         None => Vec::new(),
         Some(v) => {
-            let arr = v.as_array().ok_or_else(|| "'args' must be an array of strings".to_string())?;
+            let arr = v
+                .as_array()
+                .ok_or_else(|| "'args' must be an array of strings".to_string())?;
             let mut parsed = Vec::with_capacity(arr.len());
             for item in arr {
-                let s = item.as_str().ok_or_else(|| "All 'args' items must be strings".to_string())?;
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| "All 'args' items must be strings".to_string())?;
                 parsed.push(s.to_string());
             }
             parsed
@@ -195,7 +206,10 @@ pub fn execute_process(
         Some(cwd) if !cwd.trim().is_empty() => {
             let p = jail.resolve_and_verify(cwd)?;
             if !p.is_dir() {
-                return Err(format!("Working directory is not a valid directory: {}", p.display()));
+                return Err(format!(
+                    "Working directory is not a valid directory: {}",
+                    p.display()
+                ));
             }
             p
         }
@@ -219,10 +233,18 @@ pub fn execute_process(
     };
 
     // Policy check (fail-closed)
-    let decision = policy.evaluate_process_exec(&executable, &args, req.allowed_executables.as_deref());
+    let decision =
+        policy.evaluate_process_exec(&executable, &args, req.allowed_executables.as_deref());
     if !decision.is_allowed() {
-        auditor.log_command(&display_cmd, &format!("POLICY_DENIED: {}", decision.reason()), None);
-        return Err(format!("Process blocked by security policy: {}", decision.reason()));
+        auditor.log_command(
+            &display_cmd,
+            &format!("POLICY_DENIED: {}", decision.reason()),
+            None,
+        );
+        return Err(format!(
+            "Process blocked by security policy: {}",
+            decision.reason()
+        ));
     }
     auditor.log_command(&display_cmd, "POLICY_ALLOWED", None);
 
@@ -251,15 +273,23 @@ pub fn execute_process(
             .limits
             .as_ref()
             .and_then(|l| l.cpu_time_seconds)
-            .unwrap_or(((timeout_ms + 999) / 1_000).max(1))
+            .unwrap_or(timeout_ms.div_ceil(1_000).max(1))
             .min(300),
         memory_bytes: req
             .limits
             .as_ref()
             .and_then(|l| l.memory_bytes)
             .unwrap_or(512 * 1024 * 1024),
-        max_processes: req.limits.as_ref().and_then(|l| l.max_processes).unwrap_or(10),
-        max_handles: req.limits.as_ref().and_then(|l| l.max_handles).unwrap_or(2000),
+        max_processes: req
+            .limits
+            .as_ref()
+            .and_then(|l| l.max_processes)
+            .unwrap_or(10),
+        max_handles: req
+            .limits
+            .as_ref()
+            .and_then(|l| l.max_handles)
+            .unwrap_or(2000),
     };
     limits.clamp();
 
@@ -336,8 +366,14 @@ pub fn execute_process(
         let _ = child.kill();
         let _ = child.wait();
         untrack_child(child_pid);
-        auditor.log_policy_violation("resource_enforce", &format!("Job assignment failed for PID {}: {}", child_pid, e));
-        return Err(format!("Failed to attach process supervision before execution: {}", e));
+        auditor.log_policy_violation(
+            "resource_enforce",
+            &format!("Job assignment failed for PID {}: {}", child_pid, e),
+        );
+        return Err(format!(
+            "Failed to attach process supervision before execution: {}",
+            e
+        ));
     }
 
     #[cfg(target_os = "windows")]
@@ -349,8 +385,14 @@ pub fn execute_process(
         return Err(format!("Failed to resume supervised child process: {}", e));
     }
 
-    let stdout_pipe = child.stdout.take().ok_or_else(|| "Missing child stdout pipe".to_string())?;
-    let stderr_pipe = child.stderr.take().ok_or_else(|| "Missing child stderr pipe".to_string())?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Missing child stdout pipe".to_string())?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Missing child stderr pipe".to_string())?;
     let out_thread = read_bounded_pipe(stdout_pipe, max_output_bytes);
     let err_thread = read_bounded_pipe(stderr_pipe, max_output_bytes);
 
@@ -388,9 +430,16 @@ pub fn execute_process(
                     untrack_child(child_pid);
                     let _ = out_thread.join();
                     let _ = err_thread.join();
-                    auditor.log_resource_limit(ResourceKind::HandleCount, max as u64, current as u64);
+                    auditor.log_resource_limit(
+                        ResourceKind::HandleCount,
+                        max as u64,
+                        current as u64,
+                    );
                     auditor.log_command(&display_cmd, "HANDLE_LIMIT_EXCEEDED", Some(-1));
-                    return Err(format!("RESOURCE_LIMIT_EXCEEDED: handle count {} exceeded max {}", current, max));
+                    return Err(format!(
+                        "RESOURCE_LIMIT_EXCEEDED: handle count {} exceeded max {}",
+                        current, max
+                    ));
                 }
             } else {
                 handle_violations = 0;
@@ -485,16 +534,17 @@ mod tests {
     fn make_env() -> TestEnv {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "aelvo_proc_test_{}_{}",
-            std::process::id(),
-            seq
-        ));
+        let root =
+            std::env::temp_dir().join(format!("aelvo_proc_test_{}_{}", std::process::id(), seq));
         std::fs::create_dir_all(&root).expect("create temp workspace");
         let root_str = root.to_str().expect("utf8 temp path");
         let jail = FsJail::new(root_str, root_str).expect("jail construction");
         let auditor = Auditor::new_with_dir(None);
-        TestEnv { jail, auditor, root }
+        TestEnv {
+            jail,
+            auditor,
+            root,
+        }
     }
 
     fn proc_request(executable: &str, args: Vec<&str>, allowed: Option<Vec<&str>>) -> Request {
@@ -558,7 +608,10 @@ mod tests {
         std::env::set_var("MY_APP_TOKEN", "tok_secret_value");
         let safe = build_safe_child_env(None);
         for (k, _) in &safe {
-            assert!(!is_secret_env_key(k), "secret key leaked into child env: {k}");
+            assert!(
+                !is_secret_env_key(k),
+                "secret key leaked into child env: {k}"
+            );
         }
     }
 

@@ -14,7 +14,7 @@ import type { ToolRegistry } from "../tools/registry/registry.js";
 import type { ObjectiveOccurrence, PersistentObjective } from "./contracts.js";
 import type { NotificationService } from "./notifications.js";
 import type { ObjectiveManager } from "./objectives.js";
-import { resolveMissedRuns } from "./time.js";
+import { computeNextOccurrenceAt, resolveMissedRuns } from "./time.js";
 import {
   evaluateConditionPredicate,
   type AuthorizedTriggerEvent,
@@ -123,6 +123,12 @@ export function computeSchedulingPriority(
   return 0.35 * urgency + 0.30 * userPriority + 0.20 * aging + 0.15 * criticality - 0.15 * pressure;
 }
 
+export type DeterministicActionHandler = (ctx: {
+  readonly objective: PersistentObjective;
+  readonly occurrence: ObjectiveOccurrence;
+  readonly now: Date;
+}) => Promise<{ readonly handled: boolean; readonly success?: boolean; readonly detail?: string }>;
+
 export interface AutonomousRuntimeDeps {
   readonly objectives: ObjectiveManager;
   readonly triggers: EventTriggerEngine;
@@ -139,6 +145,12 @@ export interface AutonomousRuntimeDeps {
   readonly maxConcurrentBackground?: number;
   readonly workerId?: string;
   readonly schedulingPolicy?: SchedulingPolicyMode;
+  /**
+   * Optional handler for objectives whose work is deterministic (for example a
+   * local reminder). It runs instead of a model-driven run. Objectives marked
+   * `deterministic` fail closed when no handler is registered.
+   */
+  readonly deterministicAction?: DeterministicActionHandler;
 }
 
 export class AutonomousSchedulerRuntime {
@@ -153,6 +165,7 @@ export class AutonomousSchedulerRuntime {
   private readonly loopMonitor = monitorEventLoopDelay({ resolution: 20 });
   private conditionObservations: Record<string, number | string | boolean> = {};
   private lastConsolidationMs = 0;
+  private deterministicAction: DeterministicActionHandler | undefined;
 
   constructor(private readonly deps: AutonomousRuntimeDeps) {
     this.workerId = deps.workerId ?? `autonomy-${process.pid}`;
@@ -163,6 +176,11 @@ export class AutonomousSchedulerRuntime {
   setEnabled(enabled: boolean): void {
     this.enabled = enabled;
     if (!enabled) this.stop();
+  }
+
+  /** Register the deterministic action executor after composition. */
+  setDeterministicAction(handler: DeterministicActionHandler | undefined): void {
+    this.deterministicAction = handler;
   }
 
   isEnabled(): boolean {
@@ -415,6 +433,86 @@ export class AutonomousSchedulerRuntime {
     };
   }
 
+  /**
+   * Run a deterministic objective without any model call. Returns `undefined`
+   * when the objective is not deterministic so the normal path continues.
+   */
+  private async executeDeterministic(
+    obj: PersistentObjective,
+    occ: ObjectiveOccurrence,
+    now: Date,
+  ): Promise<boolean | undefined> {
+    const requiresDeterministic =
+      obj.requirements.includes("deterministic") || obj.requirements.includes("no_model");
+    const handler = this.deps.deterministicAction ?? this.deterministicAction;
+    if (handler === undefined) {
+      if (!requiresDeterministic) return undefined;
+      this.deps.objectives.failOccurrence(
+        occ.id,
+        this.workerId,
+        occ.leaseEpoch,
+        "Deterministic objective executed with no handler registered",
+        false,
+      );
+      this.deps.objectives.transitionObjective(obj.id, "blocked", obj.generation);
+      this.deps.notifications.notify({
+        category: "objective_blocked",
+        objectiveId: obj.id,
+        dedupKey: `det_missing_${occ.id}`,
+        title: "Objective Blocked",
+        body: `Deterministic objective "${obj.goal}" has no registered action handler.`,
+        urgency: "high",
+        now,
+      });
+      return false;
+    }
+
+    const result = await handler({ objective: obj, occurrence: occ, now });
+    if (!result.handled) {
+      if (!requiresDeterministic) return undefined;
+      this.deps.objectives.failOccurrence(
+        occ.id,
+        this.workerId,
+        occ.leaseEpoch,
+        result.detail ?? "Deterministic action was not handled",
+        false,
+      );
+      this.deps.objectives.transitionObjective(obj.id, "blocked", obj.generation);
+      return false;
+    }
+
+    if (result.success === false) {
+      this.deps.objectives.failOccurrence(
+        occ.id,
+        this.workerId,
+        occ.leaseEpoch,
+        result.detail ?? "Deterministic action failed",
+        false,
+      );
+      this.deps.objectives.transitionObjective(obj.id, "failed", obj.generation);
+      return false;
+    }
+
+    this.deps.objectives.completeOccurrence(occ.id, this.workerId, occ.leaseEpoch, {});
+    const isRecurring =
+      obj.trigger.kind === "interval" ||
+      obj.trigger.kind === "calendar" ||
+      obj.trigger.kind === "event" ||
+      obj.trigger.kind === "condition";
+    this.deps.objectives.transitionObjective(
+      obj.id,
+      isRecurring ? "scheduled" : "completed",
+      obj.generation,
+      isRecurring
+        ? {
+            nextRunAt:
+              (computeNextOccurrenceAt(obj.trigger, now, obj.timeZone) ?? now).toISOString(),
+          }
+        : {},
+    );
+    return true;
+  }
+
   private async executeOccurrence(
     obj: PersistentObjective,
     occ: ObjectiveOccurrence,
@@ -455,12 +553,16 @@ export class AutonomousSchedulerRuntime {
     const claimed = this.deps.objectives.claimOccurrence(occ.id, this.workerId, 30_000, now);
     if (!claimed) return false;
 
-    this.activeBackgroundRuns += 1;
     const runningObj = this.deps.objectives.transitionObjective(
       obj.id,
       "running",
       obj.generation,
     );
+
+    const deterministic = await this.executeDeterministic(runningObj, claimed, now);
+    if (deterministic !== undefined) return deterministic;
+
+    this.activeBackgroundRuns += 1;
 
     try {
       const gateway = this.deps.agent.getGateway();

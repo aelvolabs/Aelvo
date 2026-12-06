@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { Link, useLocation } from "react-router-dom";
+import { useOptionalDesktop } from "../desktop/DesktopContext";
 
 interface LayoutProps {
   children: ReactNode;
@@ -12,9 +13,12 @@ const NAV_ITEMS = [
   { path: "/dashboard", label: "Dashboard", icon: "◉" },
   { path: "/files", label: "Files", icon: "▤" },
   { path: "/tasks", label: "Tasks", icon: "☰" },
+  { path: "/productivity", label: "Productivity", icon: "▦" },
   { path: "/knowledge", label: "Knowledge", icon: "◈" },
   { path: "/agents", label: "Agents", icon: "●" },
   { path: "/providers", label: "Providers", icon: "🔑" },
+  { path: "/desktop", label: "Desktop", icon: "◐" },
+  { path: "/settings", label: "Settings", icon: "⚙" },
 ];
 
 const STATUS_STYLES: Record<string, { color: string; label: string; dot: string }> = {
@@ -26,7 +30,9 @@ const STATUS_STYLES: Record<string, { color: string; label: string; dot: string 
 
 export function Layout({ children, connectionStatus, eventCount }: LayoutProps) {
   const location = useLocation();
+  const desktop = useOptionalDesktop();
   const status = STATUS_STYLES[connectionStatus] || STATUS_STYLES.disconnected;
+  const runtimeState = desktop?.mode === "desktop" ? desktop.status?.state ?? "unknown" : null;
 
   return (
     <div className="flex h-screen overflow-hidden bg-[#FFF7EC]">
@@ -79,6 +85,20 @@ export function Layout({ children, connectionStatus, eventCount }: LayoutProps) 
           <div className="text-[11px] text-ink-muted mt-1">
             {eventCount} events streamed
           </div>
+          {runtimeState && (
+            <div className="text-[11px] text-ink-muted mt-1 flex items-center gap-1.5">
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  runtimeState === "running"
+                    ? "bg-emerald-500"
+                    : runtimeState === "starting"
+                      ? "bg-amber-500 animate-pulse"
+                      : "bg-rose-500"
+                }`}
+              />
+              runtime {runtimeState}
+            </div>
+          )}
         </div>
       </aside>
 

@@ -1,10 +1,10 @@
+use crate::resource::ResourceKind;
+use regex::Regex;
+use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use serde_json::{Value, json};
-use regex::Regex;
-use crate::resource::ResourceKind;
 
 // ═══════════════════════════════════════════════════════════════════════
 // Security Event Types
@@ -58,18 +58,18 @@ impl SecurityEvent {
 
 /// Known patterns for secrets that must be redacted from audit logs.
 const SECRET_PATTERNS: &[&str] = &[
-    r"AIza[0-9A-Za-z_-]{30,}",                              // Google / Gemini API keys
-    r"sk-ant-[A-Za-z0-9_-]{16,}",                           // Anthropic keys
-    r"sk-[A-Za-z0-9_-]{16,}",                               // Generic sk- keys
-    r"sk_live_[a-zA-Z0-9]{24,}",                            // Stripe live secret key
-    r"sk_test_[a-zA-Z0-9]{24,}",                            // Stripe test secret key
-    r"pk_live_[a-zA-Z0-9]{24,}",                            // Stripe live publishable key
-    r"github_pat_[A-Za-z0-9_]{20,}",                        // GitHub fine-grained PAT
-    r"gh[pousr]_[A-Za-z0-9_]{20,}",                         // GitHub tokens
-    r"xox[bapr]-[a-zA-Z0-9-]{24,}",                         // Slack tokens
-    r"AKIA[0-9A-Z]{16}",                                    // AWS access key ID
+    r"AIza[0-9A-Za-z_-]{30,}",       // Google / Gemini API keys
+    r"sk-ant-[A-Za-z0-9_-]{16,}",    // Anthropic keys
+    r"sk-[A-Za-z0-9_-]{16,}",        // Generic sk- keys
+    r"sk_live_[a-zA-Z0-9]{24,}",     // Stripe live secret key
+    r"sk_test_[a-zA-Z0-9]{24,}",     // Stripe test secret key
+    r"pk_live_[a-zA-Z0-9]{24,}",     // Stripe live publishable key
+    r"github_pat_[A-Za-z0-9_]{20,}", // GitHub fine-grained PAT
+    r"gh[pousr]_[A-Za-z0-9_]{20,}",  // GitHub tokens
+    r"xox[bapr]-[a-zA-Z0-9-]{24,}",  // Slack tokens
+    r"AKIA[0-9A-Z]{16}",             // AWS access key ID
     r"eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}", // JWT tokens
-    r"(?i)(?:Bearer|Basic)\s+[A-Za-z0-9._~+/-]{12,}=*",     // HTTP Auth headers
+    r"(?i)(?:Bearer|Basic)\s+[A-Za-z0-9._~+/-]{12,}=*", // HTTP Auth headers
     r"(?i)(?:key|api_?key|bridge_?token|resumption_?handle|token|secret|password)[=:]\s*\S{6,}",
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
     r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
@@ -323,7 +323,13 @@ impl Auditor {
             let (year, month, day) = days_to_date(days);
             format!(
                 "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-                year, month, day, hours, minutes, seconds, micros / 1000
+                year,
+                month,
+                day,
+                hours,
+                minutes,
+                seconds,
+                micros / 1000
             )
         };
 
@@ -379,9 +385,7 @@ impl Auditor {
     /// Redact secrets from a JSON value (recursively).
     pub fn redact_params(&self, val: &Value) -> Value {
         match val {
-            Value::String(s) => {
-                Value::String(self.redact_string(s))
-            }
+            Value::String(s) => Value::String(self.redact_string(s)),
             Value::Object(map) => {
                 let mut new_map = serde_json::Map::new();
                 for (k, v) in map {
@@ -389,9 +393,7 @@ impl Auditor {
                 }
                 Value::Object(new_map)
             }
-            Value::Array(arr) => {
-                Value::Array(arr.iter().map(|v| self.redact_params(v)).collect())
-            }
+            Value::Array(arr) => Value::Array(arr.iter().map(|v| self.redact_params(v)).collect()),
             other => other.clone(),
         }
     }
@@ -450,8 +452,8 @@ pub fn read_audit_log(workspace_root: &str) -> Result<Vec<Value>, String> {
         return Ok(Vec::new());
     }
 
-    let content = fs::read_to_string(&path)
-        .map_err(|e| format!("Failed to read audit log: {}", e))?;
+    let content =
+        fs::read_to_string(&path).map_err(|e| format!("Failed to read audit log: {}", e))?;
 
     let mut records = Vec::new();
     for line in content.lines() {
@@ -491,7 +493,10 @@ pub fn verify_audit_integrity(workspace_root: &str) -> Result<(usize, Vec<String
         for pattern in SECRET_PATTERNS {
             if let Ok(re) = Regex::new(pattern) {
                 if re.is_match(&serialized) {
-                    errors.push(format!("Unredacted secret detected matching pattern: {}", pattern));
+                    errors.push(format!(
+                        "Unredacted secret detected matching pattern: {}",
+                        pattern
+                    ));
                 }
             }
         }

@@ -82,7 +82,8 @@ pub trait ResourceGovernorImpl: Send {
 #[allow(
     non_camel_case_types,
     non_snake_case,
-    dead_code
+    dead_code,
+    clippy::upper_case_acronyms
 )]
 mod win_impl {
     use super::*;
@@ -175,10 +176,7 @@ mod win_impl {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn CreateJobObjectW(
-            lpJobAttributes: *const c_void,
-            lpName: LPCWSTR,
-        ) -> HANDLE;
+        fn CreateJobObjectW(lpJobAttributes: *const c_void, lpName: LPCWSTR) -> HANDLE;
 
         fn SetInformationJobObject(
             hJob: HANDLE,
@@ -187,55 +185,25 @@ mod win_impl {
             cbJobObjectInfoLength: DWORD,
         ) -> BOOL;
 
-        fn AssignProcessToJobObject(
-            hJob: HANDLE,
-            hProcess: HANDLE,
-        ) -> BOOL;
+        fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) -> BOOL;
 
-        fn OpenProcess(
-            dwDesiredAccess: DWORD,
-            bInheritHandle: BOOL,
-            dwProcessId: DWORD,
-        ) -> HANDLE;
+        fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) -> HANDLE;
 
-        fn CloseHandle(
-            hObject: HANDLE,
-        ) -> BOOL;
+        fn CloseHandle(hObject: isize) -> BOOL;
 
-        fn GetProcessHandleCount(
-            hProcess: HANDLE,
-            pdwHandleCount: LPDWORD,
-        ) -> BOOL;
+        fn GetProcessHandleCount(hProcess: HANDLE, pdwHandleCount: LPDWORD) -> BOOL;
 
-        fn TerminateJobObject(
-            hJob: HANDLE,
-            uExitCode: u32,
-        ) -> BOOL;
+        fn TerminateJobObject(hJob: HANDLE, uExitCode: u32) -> BOOL;
 
-        fn CreateToolhelp32Snapshot(
-            dwFlags: DWORD,
-            th32ProcessID: DWORD,
-        ) -> HANDLE;
+        fn CreateToolhelp32Snapshot(dwFlags: DWORD, th32ProcessID: DWORD) -> HANDLE;
 
-        fn Thread32First(
-            hSnapshot: HANDLE,
-            lpte: *mut THREADENTRY32,
-        ) -> BOOL;
+        fn Thread32First(hSnapshot: HANDLE, lpte: *mut THREADENTRY32) -> BOOL;
 
-        fn Thread32Next(
-            hSnapshot: HANDLE,
-            lpte: *mut THREADENTRY32,
-        ) -> BOOL;
+        fn Thread32Next(hSnapshot: HANDLE, lpte: *mut THREADENTRY32) -> BOOL;
 
-        fn OpenThread(
-            dwDesiredAccess: DWORD,
-            bInheritHandle: BOOL,
-            dwThreadId: DWORD,
-        ) -> HANDLE;
+        fn OpenThread(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwThreadId: DWORD) -> HANDLE;
 
-        fn ResumeThread(
-            hThread: HANDLE,
-        ) -> DWORD;
+        fn ResumeThread(hThread: HANDLE) -> DWORD;
     }
 
     // ── Windows ResourceGovernor ────────────────────────────────────
@@ -258,8 +226,7 @@ mod win_impl {
                     );
                 }
 
-                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION =
-                    std::mem::zeroed();
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
 
                 // Per-process CPU time limit (in 100-ns intervals)
                 info.BasicLimitInformation.PerProcessUserTimeLimit =
@@ -289,10 +256,9 @@ mod win_impl {
                 );
 
                 if result == FALSE {
-                    CloseHandle(job_handle);
+                    CloseHandle(job_handle as isize);
                     return Err(
-                        "SetInformationJobObject failed: could not apply resource limits"
-                            .into(),
+                        "SetInformationJobObject failed: could not apply resource limits".into(),
                     );
                 }
 
@@ -318,7 +284,7 @@ mod win_impl {
                 }
 
                 let result = AssignProcessToJobObject(self.job_handle, process_handle);
-                CloseHandle(process_handle);
+                CloseHandle(process_handle as isize);
 
                 if result == FALSE {
                     return Err(format!(
@@ -354,9 +320,8 @@ mod win_impl {
                 }
 
                 let mut handle_count: DWORD = 0;
-                let result =
-                    GetProcessHandleCount(process_handle, &mut handle_count as LPDWORD);
-                CloseHandle(process_handle);
+                let result = GetProcessHandleCount(process_handle, &mut handle_count as LPDWORD);
+                CloseHandle(process_handle as isize);
 
                 if result == FALSE {
                     return Ok((false, 0, self.limits.max_handles));
@@ -374,7 +339,7 @@ mod win_impl {
     impl Drop for WindowsResourceGovernor {
         fn drop(&mut self) {
             unsafe {
-                CloseHandle(self.job_handle);
+                CloseHandle(self.job_handle as isize);
             }
         }
     }
@@ -397,7 +362,7 @@ mod win_impl {
                             if ResumeThread(th) != u32::MAX {
                                 resumed += 1;
                             }
-                            CloseHandle(th);
+                            CloseHandle(th as isize);
                         }
                     }
                     entry.dwSize = std::mem::size_of::<THREADENTRY32>() as DWORD;
@@ -406,7 +371,7 @@ mod win_impl {
                     }
                 }
             }
-            CloseHandle(snap);
+            CloseHandle(snap as isize);
             if resumed == 0 {
                 return Err(format!("No threads resumed for suspended PID {}", pid));
             }
@@ -560,7 +525,10 @@ mod tests {
             diagnose_limit_violation(Some(-1073740790)),
             Some(ResourceKind::CpuTime)
         );
-        assert_eq!(diagnose_limit_violation(Some(3)), Some(ResourceKind::CpuTime));
+        assert_eq!(
+            diagnose_limit_violation(Some(3)),
+            Some(ResourceKind::CpuTime)
+        );
         assert_eq!(diagnose_limit_violation(Some(0)), None);
         assert_eq!(diagnose_limit_violation(Some(1)), None);
         assert_eq!(diagnose_limit_violation(None), None);

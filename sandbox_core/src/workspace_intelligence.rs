@@ -94,7 +94,8 @@ impl FileSnapshot {
     /// Create a snapshot of a file/directory.
     pub fn from_path(base: &Path, relative: &str) -> Result<Self, String> {
         let full = base.join(relative);
-        let meta = fs::metadata(&full).map_err(|e| format!("Failed to stat '{}': {}", relative, e))?;
+        let meta =
+            fs::metadata(&full).map_err(|e| format!("Failed to stat '{}': {}", relative, e))?;
 
         let modified = meta
             .modified()
@@ -136,7 +137,7 @@ impl FileSnapshot {
                     relative_path: self.relative_path.clone(),
                     drifted: true,
                     reason: "FILE_DELETED".to_string(),
-                    detail: format!("File existed at snapshot but is now gone"),
+                    detail: "File existed at snapshot but is now gone".to_string(),
                     old_state: Some(format!(
                         "existed={}, size={}, is_file={}",
                         self.existed, self.size_bytes, self.is_file
@@ -158,7 +159,8 @@ impl FileSnapshot {
         if current.len() != self.size_bytes {
             reasons.push(format!(
                 "size changed: {} -> {}",
-                self.size_bytes, current.len()
+                self.size_bytes,
+                current.len()
             ));
         }
 
@@ -241,12 +243,12 @@ pub struct WorkspaceIntelligence {
 impl WorkspaceIntelligence {
     /// Create a new workspace intelligence engine with default zones.
     pub fn new(workspace_root: &str) -> Result<Self, String> {
-        let ws = Path::new(workspace_root)
-            .canonicalize()
-            .map_err(|e| format!(
+        let ws = Path::new(workspace_root).canonicalize().map_err(|e| {
+            format!(
                 "Failed to canonicalize workspace root '{}': {}",
                 workspace_root, e
-            ))?;
+            )
+        })?;
 
         let mut engine = WorkspaceIntelligence {
             workspace_root: ws.clone(),
@@ -328,17 +330,20 @@ impl WorkspaceIntelligence {
 
     /// Mark a file as protected (cannot be modified or deleted).
     pub fn add_protected_file(&mut self, relative_path: &str) {
-        self.protected_files.insert(self.workspace_root.join(relative_path));
+        self.protected_files
+            .insert(self.workspace_root.join(relative_path));
     }
 
     /// Mark a directory as protected (cannot be modified recursively).
     pub fn add_protected_dir(&mut self, relative_path: &str) {
-        self.protected_dirs.insert(self.workspace_root.join(relative_path));
+        self.protected_dirs
+            .insert(self.workspace_root.join(relative_path));
     }
 
     /// Add a path to the deny list (completely blocked).
     pub fn add_denied_path(&mut self, relative_path: &str) {
-        self.denied_paths.insert(self.workspace_root.join(relative_path));
+        self.denied_paths
+            .insert(self.workspace_root.join(relative_path));
     }
 
     // ── Path Checking ───────────────────────────────────────────────
@@ -357,23 +362,21 @@ impl WorkspaceIntelligence {
         // Walk up to find nearest existing ancestor for non-existent paths
         let canonical = match resolved.canonicalize() {
             Ok(p) => p,
-            Err(_) => {
-                match self.resolve_nearest_ancestor(&resolved) {
-                    Some(ancestor) => {
-                        return self.check_path_inner(&ancestor, path);
-                    }
-                    None => {
-                        return ZoneCheckResult {
-                            in_known_zone: false,
-                            access: ZoneAccess::Blocked,
-                            zone_description: "Zone undetermined — cannot resolve path".into(),
-                            protected: false,
-                            denied: true,
-                            explanation: format!("Cannot resolve path '{}'", path),
-                        };
-                    }
+            Err(_) => match self.resolve_nearest_ancestor(&resolved) {
+                Some(ancestor) => {
+                    return self.check_path_inner(&ancestor, path);
                 }
-            }
+                None => {
+                    return ZoneCheckResult {
+                        in_known_zone: false,
+                        access: ZoneAccess::Blocked,
+                        zone_description: "Zone undetermined — cannot resolve path".into(),
+                        protected: false,
+                        denied: true,
+                        explanation: format!("Cannot resolve path '{}'", path),
+                    };
+                }
+            },
         };
 
         self.check_path_inner(&canonical, path)
@@ -385,14 +388,12 @@ impl WorkspaceIntelligence {
         let mut current = path;
         for _ in 0..20 {
             // Safety guard: max 20 levels deep
-            match current.parent() {
-                Some(parent) => {
-                    if let Ok(canon) = parent.canonicalize() {
-                        return Some(canon);
-                    }
-                    current = parent;
+            {
+                let parent = current.parent()?;
+                if let Ok(canon) = parent.canonicalize() {
+                    return Some(canon);
                 }
-                None => return None,
+                current = parent;
             }
         }
         None
@@ -462,7 +463,11 @@ impl WorkspaceIntelligence {
             // Within workspace but not in a specific zone: default read-write
             ZoneCheckResult {
                 in_known_zone: false,
-                access: if protected { ZoneAccess::ReadOnly } else { ZoneAccess::ReadWrite },
+                access: if protected {
+                    ZoneAccess::ReadOnly
+                } else {
+                    ZoneAccess::ReadWrite
+                },
                 zone_description: "Workspace (default zone)".into(),
                 protected,
                 denied: false,
@@ -490,12 +495,18 @@ impl WorkspaceIntelligence {
         if result.access.can_write() {
             (true, result.explanation)
         } else if !result.access.can_read() {
-            (false, format!("Access denied to path '{}': {}", path, result.explanation))
+            (
+                false,
+                format!("Access denied to path '{}': {}", path, result.explanation),
+            )
         } else {
-            (false, format!(
-                "Write access denied to path '{}': {} (zone: {})",
-                path, result.explanation, result.zone_description
-            ))
+            (
+                false,
+                format!(
+                    "Write access denied to path '{}': {} (zone: {})",
+                    path, result.explanation, result.zone_description
+                ),
+            )
         }
     }
 
@@ -505,7 +516,13 @@ impl WorkspaceIntelligence {
         if result.access.can_read() {
             (true, result.explanation)
         } else {
-            (false, format!("Read access denied to path '{}': {}", path, result.explanation))
+            (
+                false,
+                format!(
+                    "Read access denied to path '{}': {}",
+                    path, result.explanation
+                ),
+            )
         }
     }
 
@@ -577,9 +594,8 @@ impl WorkspaceIntelligence {
                 count += 1;
                 count += self.walk_and_snapshot(&entry.path(), &rel)?;
             } else if ft.is_file() {
-                let snapshot = FileSnapshot::from_path(&ws_root, &rel).unwrap_or_else(|_| {
-                    FileSnapshot::nonexistent(&rel)
-                });
+                let snapshot = FileSnapshot::from_path(&ws_root, &rel)
+                    .unwrap_or_else(|_| FileSnapshot::nonexistent(&rel));
                 self.snapshots.insert(rel, snapshot);
                 count += 1;
             }
@@ -592,7 +608,7 @@ impl WorkspaceIntelligence {
     pub fn check_drift(&self) -> Vec<DriftResult> {
         let mut results = Vec::new();
 
-        for (_path, snapshot) in &self.snapshots {
+        for snapshot in self.snapshots.values() {
             // Skip .git snapshots (too large, not meaningful)
             if snapshot.relative_path.starts_with(".git") {
                 continue;
@@ -682,11 +698,13 @@ mod tests {
     #[test]
     fn test_readonly_zone() {
         let dir = std::env::temp_dir().join("ws_test_ro");
-        let _ = fs::create_dir_all(&dir.join("config"));
+        let _ = fs::create_dir_all(dir.join("config"));
         fs::write(dir.join("config").join("settings.json"), b"{}").unwrap();
 
         let mut engine = WorkspaceIntelligence::new(&dir.to_string_lossy()).unwrap();
-        engine.add_readonly_zone("config", "Configuration files").unwrap();
+        engine
+            .add_readonly_zone("config", "Configuration files")
+            .unwrap();
 
         let (can_write, _) = engine.can_write("config/settings.json");
         assert!(!can_write, "Should not allow write to readonly zone");
@@ -699,7 +717,7 @@ mod tests {
     #[test]
     fn test_blocked_zone() {
         let dir = std::env::temp_dir().join("ws_test_blocked");
-        let _ = fs::create_dir_all(&dir.join("secrets"));
+        let _ = fs::create_dir_all(dir.join("secrets"));
         fs::write(dir.join("secrets").join("key.txt"), b"secret").unwrap();
 
         let mut engine = WorkspaceIntelligence::new(&dir.to_string_lossy()).unwrap();
@@ -730,7 +748,7 @@ mod tests {
     #[test]
     fn test_protected_directory() {
         let dir = std::env::temp_dir().join("ws_test_prot_dir");
-        let _ = fs::create_dir_all(&dir.join(".git"));
+        let _ = fs::create_dir_all(dir.join(".git"));
         fs::write(dir.join(".git").join("HEAD"), b"ref: refs/heads/main").unwrap();
 
         let mut engine = WorkspaceIntelligence::new(&dir.to_string_lossy()).unwrap();
@@ -788,7 +806,10 @@ mod tests {
         // Check drift
         let drifts = engine.check_drift();
         let modified_drift = drifts.iter().find(|d| d.relative_path == "stable.txt");
-        assert!(modified_drift.is_some(), "Should detect drift in modified file");
+        assert!(
+            modified_drift.is_some(),
+            "Should detect drift in modified file"
+        );
         assert!(modified_drift.unwrap().drifted);
         let _ = fs::remove_dir_all(&dir);
     }

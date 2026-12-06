@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import type { UIEvent, ConnectionStatus } from "../types";
 import { useSettings } from "../context/SettingsContext";
+import { useOptionalDesktop } from "../desktop/DesktopContext";
 
 interface UseWebSocketReturn {
   status: ConnectionStatus;
@@ -128,6 +129,10 @@ export function toUiEvent(message: unknown): UIEvent | null {
     return uiEvent("voice_state", text(voice?.state) || "disabled", voice ?? envelope);
   }
 
+  if (envelope.type === "productivity.tasks") {
+    return uiEvent("productivity_tasks", "Productivity state", envelope);
+  }
+
   if (envelope.type === "voice.devices") {
     const devices = record(envelope.devices);
     return uiEvent("voice_devices", "Audio devices", devices ?? envelope);
@@ -141,8 +146,13 @@ export function toUiEvent(message: unknown): UIEvent | null {
   return null;
 }
 
-export function useWebSocket(): UseWebSocketReturn {
+export function useWebSocket(override?: { url: string; token: string } | null): UseWebSocketReturn {
   const { config } = useSettings();
+  const desktop = useOptionalDesktop();
+  // The desktop shell supplies an ephemeral loopback endpoint and a per-launch
+  // token from main-process memory. Nothing is read from storage in that mode.
+  const activeUrl = override?.url ?? desktop?.connection?.url ?? config.url;
+  const activeToken = override?.token ?? desktop?.connection?.token ?? config.token;
   const [status, setStatus] = useState<ConnectionStatus>("disconnected");
   const [lastError, setLastError] = useState<string | null>(null);
   const [events, setEvents] = useState<UIEvent[]>([]);
@@ -163,25 +173,31 @@ export function useWebSocket(): UseWebSocketReturn {
     if (wsRef.current?.readyState === WebSocket.OPEN) return;
     if (!mountedRef.current) return;
 
+    if (desktop?.mode === "desktop" && !desktop.connection) {
+      // The shell has not published a ready runtime yet; never fall back to a
+      // fixed port from the browser configuration in desktop mode.
+      setStatus("connecting");
+      return;
+    }
     setStatus("connecting");
-    setLastError(config.token ? null : "Set the bridge token (aelvo serve writes it to dataDir/bridge-token).");
+    setLastError(activeToken ? null : "Set the bridge token (aelvo serve writes it to dataDir/bridge-token).");
 
     try {
-      const ws = new WebSocket(config.url);
+      const ws = new WebSocket(activeUrl);
 
       ws.onopen = () => {
         if (!mountedRef.current) {
           ws.close();
           return;
         }
-        if (!config.token) {
+        if (!activeToken) {
           setStatus("error");
           setLastError("Bridge token missing. Append ?token=<token> to the UI URL or set VITE_BRIDGE_TOKEN.");
           ws.close();
           return;
         }
         // The bridge requires an auth-first handshake before any command.
-        ws.send(JSON.stringify({ type: "auth", token: config.token }));
+        ws.send(JSON.stringify({ type: "auth", token: activeToken }));
       };
 
       ws.onmessage = (event: MessageEvent) => {
@@ -190,7 +206,7 @@ export function useWebSocket(): UseWebSocketReturn {
           const message = record(JSON.parse(event.data));
           if (!message) return;
           if (message.type === "ready") {
-            setStatus(config.token ? "connecting" : "error");
+            setStatus(activeToken ? "connecting" : "error");
             return;
           }
           if (message.type === "authenticated") {
@@ -223,7 +239,7 @@ export function useWebSocket(): UseWebSocketReturn {
         if (!mountedRef.current) return;
         setStatus((current) => (current === "error" ? "error" : "disconnected"));
         wsRef.current = null;
-        if (!config.token) return;
+        if (!activeToken) return;
         scheduleReconnect();
       };
 
@@ -240,7 +256,15 @@ export function useWebSocket(): UseWebSocketReturn {
         scheduleReconnect();
       }
     }
-  }, [config.url, config.token, config.reconnectDelay, config.maxEvents, scheduleReconnect]);
+  }, [
+    activeUrl,
+    activeToken,
+    config.reconnectDelay,
+    config.maxEvents,
+    desktop?.mode,
+    desktop?.connection,
+    scheduleReconnect,
+  ]);
 
   const sendMessage = useCallback((message: string): boolean => {
     const ws = wsRef.current;

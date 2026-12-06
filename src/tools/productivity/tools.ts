@@ -11,6 +11,8 @@ import { defineTool, type AnyTool } from "../registry/types.js";
 export interface ProductivityToolsDeps {
   readonly productivity: ProductivityService;
   readonly memory?: MemoryService;
+  /** Called after a task mutation so its M08 reminder schedule can be synced. */
+  readonly onTaskChanged?: (taskId: string) => void;
 }
 
 const RecordSchema = z.record(z.string(), z.unknown());
@@ -397,6 +399,7 @@ export function createProductivityTools(deps: ProductivityToolsDeps): AnyTool[] 
         ...(input.dependencies ? { dependencies: input.dependencies } : {}),
         ...(input.reminderAt ? { reminderAt: input.reminderAt } : {}),
       });
+      if (task.reminderAt !== undefined) deps.onTaskChanged?.(task.id);
       return {
         summary: `Created personal task '${task.title}' (${task.id})`,
         data: { task },
@@ -421,6 +424,7 @@ export function createProductivityTools(deps: ProductivityToolsDeps): AnyTool[] 
     summary: (input) => `Complete personal task ${input.taskId}`,
     execute: async (input) => {
       const task = deps.productivity.local.completeTask(input.taskId);
+      deps.onTaskChanged?.(task.id);
       return {
         summary: `Completed personal task '${task.title}' (${task.id})`,
         data: { task },

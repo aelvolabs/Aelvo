@@ -69,6 +69,13 @@ audit_artifacts/
 # Rust build artifacts
 sandbox_core/target/
 native_worker/target/
+src-tauri/target/
+src-tauri/gen/
+
+# Assembled desktop runtime (generated; never committed)
+desktop-runtime/
+src-tauri/resources/desktop-runtime/*
+!src-tauri/resources/desktop-runtime/README.txt
 
 # SQLite sidecars (may contain credential data)
 *.db-shm

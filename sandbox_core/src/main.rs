@@ -1,16 +1,16 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::io::{self, Read};
 use std::time::Instant;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
-pub mod fs_jail;
-pub mod process;
-pub mod policy;
 pub mod audit;
+pub mod checkpoint;
+pub mod fs_jail;
+pub mod policy;
+pub mod process;
 pub mod resource;
 pub mod threat_detection;
 pub mod workspace_intelligence;
-pub mod checkpoint;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 const MAX_STDIN_BYTES: u64 = 2 * 1024 * 1024;
@@ -139,7 +139,12 @@ fn probe_payload() -> RunResult {
                 "arbitrary_subproc_network_isolation": false
             }
         })),
-        logs: format!("sandbox_core protocol v{} ({}/{})", PROTOCOL_VERSION, current_platform(), current_arch()),
+        logs: format!(
+            "sandbox_core protocol v{} ({}/{})",
+            PROTOCOL_VERSION,
+            current_platform(),
+            current_arch()
+        ),
         audit: Some(json!({ "probed": true })),
     }
 }
@@ -147,7 +152,10 @@ fn probe_payload() -> RunResult {
 fn classify_error_code(msg: &str) -> &'static str {
     if msg.starts_with("UNSUPPORTED_PROTOCOL_VERSION") {
         "UNSUPPORTED_PROTOCOL_VERSION"
-    } else if msg.starts_with("UNSUPPORTED_ACTION") || msg.starts_with("Unknown action") || msg.starts_with("Unknown or unsupported action") {
+    } else if msg.starts_with("UNSUPPORTED_ACTION")
+        || msg.starts_with("Unknown action")
+        || msg.starts_with("Unknown or unsupported action")
+    {
         "UNSUPPORTED_ACTION"
     } else if msg.starts_with("OVERSIZED_REQUEST") {
         "OVERSIZED_REQUEST"
@@ -157,7 +165,10 @@ fn classify_error_code(msg: &str) -> &'static str {
         "RESOURCE_LIMIT_EXCEEDED"
     } else if msg.contains("Protected") || msg.contains("protected") || msg.contains("credential") {
         "PATH_PROTECTED"
-    } else if msg.contains("Jail boundary") || msg.contains("escapes workspace") || msg.contains("traversal") {
+    } else if msg.contains("Jail boundary")
+        || msg.contains("escapes workspace")
+        || msg.contains("traversal")
+    {
         "PATH_OUTSIDE_WORKSPACE"
     } else if msg.contains("Reserved Windows")
         || msg.contains("Alternate data stream")
@@ -169,7 +180,10 @@ fn classify_error_code(msg: &str) -> &'static str {
         || msg.contains("reparse")
     {
         "PATH_INVALID"
-    } else if msg.contains("Policy denied") || msg.contains("blocked by security policy") || msg.contains("Shell interpreter") {
+    } else if msg.contains("Policy denied")
+        || msg.contains("blocked by security policy")
+        || msg.contains("Shell interpreter")
+    {
         "POLICY_DENIED"
     } else {
         "EXECUTION_FAILED"
@@ -181,17 +195,38 @@ fn main() {
 
     let mut buf = Vec::new();
     if let Err(e) = io::stdin().take(MAX_STDIN_BYTES + 1).read_to_end(&mut buf) {
-        respond_error("", "", "INVALID_REQUEST", &format!("Failed to read stdin: {}", e), started);
+        respond_error(
+            "",
+            "",
+            "INVALID_REQUEST",
+            &format!("Failed to read stdin: {}", e),
+            started,
+        );
         return;
     }
     if (buf.len() as u64) > MAX_STDIN_BYTES {
-        respond_error("", "", "OVERSIZED_REQUEST", &format!("OVERSIZED_REQUEST: payload exceeded {} bytes", MAX_STDIN_BYTES), started);
+        respond_error(
+            "",
+            "",
+            "OVERSIZED_REQUEST",
+            &format!(
+                "OVERSIZED_REQUEST: payload exceeded {} bytes",
+                MAX_STDIN_BYTES
+            ),
+            started,
+        );
         return;
     }
     let input = match String::from_utf8(buf) {
         Ok(s) => s,
         Err(e) => {
-            respond_error("", "", "INVALID_REQUEST", &format!("Request stdin must be valid UTF-8: {}", e), started);
+            respond_error(
+                "",
+                "",
+                "INVALID_REQUEST",
+                &format!("Request stdin must be valid UTF-8: {}", e),
+                started,
+            );
             return;
         }
     };
@@ -199,7 +234,13 @@ fn main() {
     let req: Request = match serde_json::from_str(&input) {
         Ok(r) => r,
         Err(e) => {
-            respond_error("", "", "INVALID_REQUEST", &format!("Invalid JSON request: {}", e), started);
+            respond_error(
+                "",
+                "",
+                "INVALID_REQUEST",
+                &format!("Invalid JSON request: {}", e),
+                started,
+            );
             return;
         }
     };
@@ -209,7 +250,10 @@ fn main() {
             &req.request_id,
             &req.execution_id,
             "UNSUPPORTED_PROTOCOL_VERSION",
-            &format!("UNSUPPORTED_PROTOCOL_VERSION: expected {}, received {}", PROTOCOL_VERSION, req.protocol_version),
+            &format!(
+                "UNSUPPORTED_PROTOCOL_VERSION: expected {}, received {}",
+                PROTOCOL_VERSION, req.protocol_version
+            ),
             started,
         );
         return;
@@ -234,7 +278,10 @@ fn main() {
     match handle_request(&req) {
         Ok(res) => {
             let is_proc = req.action == "execute_process";
-            let is_handle = matches!(req.action.as_str(), "read_file" | "read_file_range" | "edit_file_block");
+            let is_handle = matches!(
+                req.action.as_str(),
+                "read_file" | "read_file_range" | "edit_file_block"
+            );
             respond_success(&req, res, is_proc, is_handle, started);
         }
         Err(e) => {
@@ -263,8 +310,9 @@ fn handle_request(req: &Request) -> Result<RunResult, String> {
     let policy = policy::PolicyEngine::new();
     let threat_detector = threat_detection::ThreatDetector::new();
 
-    let mut workspace_intel = workspace_intelligence::WorkspaceIntelligence::new(&req.workspace_root)
-        .map_err(|e| format!("Workspace intelligence init failed: {}", e))?;
+    let mut workspace_intel =
+        workspace_intelligence::WorkspaceIntelligence::new(&req.workspace_root)
+            .map_err(|e| format!("Workspace intelligence init failed: {}", e))?;
     for approved in &req.approved_directories {
         if let Ok(canonical) = std::fs::canonicalize(approved) {
             workspace_intel.add_zone(workspace_intelligence::Zone {
@@ -298,24 +346,41 @@ fn handle_request(req: &Request) -> Result<RunResult, String> {
     }
 
     if req.action == "execute_process" {
-        let executable = req.params.get("executable").and_then(|v| v.as_str()).unwrap_or("");
+        let executable = req
+            .params
+            .get("executable")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let args: Vec<String> = req
             .params
             .get("args")
             .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default();
-        let full_cmd = if args.is_empty() { executable.to_string() } else { format!("{} {}", executable, args.join(" ")) };
+        let full_cmd = if args.is_empty() {
+            executable.to_string()
+        } else {
+            format!("{} {}", executable, args.join(" "))
+        };
         let threat_findings = threat_detector.analyze_command(&full_cmd);
         if !threat_findings.is_empty() {
-            let (blocked, severity, summary) = threat_detection::ThreatDetector::summarize_threats(&threat_findings);
+            let (blocked, severity, summary) =
+                threat_detection::ThreatDetector::summarize_threats(&threat_findings);
             auditor.emit_security_event(
                 audit::SecurityEvent::PolicyViolation,
                 "execute_process/threat_detection",
                 &summary,
             );
             if blocked {
-                return Err(format!("Policy denied [threat={}]: {}", severity.as_str(), summary));
+                return Err(format!(
+                    "Policy denied [threat={}]: {}",
+                    severity.as_str(),
+                    summary
+                ));
             }
         }
     }
@@ -325,14 +390,22 @@ fn handle_request(req: &Request) -> Result<RunResult, String> {
             "write_atomic" | "edit_file_block" | "delete_file" => {
                 let (allowed, reason) = workspace_intel.can_write(path);
                 if !allowed {
-                    auditor.emit_security_event(audit::SecurityEvent::WorkspaceEscapeAttempt, &req.action, &reason);
+                    auditor.emit_security_event(
+                        audit::SecurityEvent::WorkspaceEscapeAttempt,
+                        &req.action,
+                        &reason,
+                    );
                     return Err(format!("Workspace intelligence blocked write: {}", reason));
                 }
             }
             "read_file" | "read_file_range" => {
                 let (allowed, reason) = workspace_intel.can_read(path);
                 if !allowed {
-                    auditor.emit_security_event(audit::SecurityEvent::WorkspaceEscapeAttempt, &req.action, &reason);
+                    auditor.emit_security_event(
+                        audit::SecurityEvent::WorkspaceEscapeAttempt,
+                        &req.action,
+                        &reason,
+                    );
                     return Err(format!("Workspace intelligence blocked read: {}", reason));
                 }
             }
@@ -340,7 +413,10 @@ fn handle_request(req: &Request) -> Result<RunResult, String> {
         }
     }
 
-    let is_write = matches!(req.action.as_str(), "write_atomic" | "edit_file_block" | "delete_file");
+    let is_write = matches!(
+        req.action.as_str(),
+        "write_atomic" | "edit_file_block" | "delete_file"
+    );
     if is_write {
         if let Some(ref mut cm) = checkpoint_mgr {
             if !cm.has_active_checkpoint() {
@@ -405,10 +481,19 @@ fn render_serializable<T: serde::Serialize>(value: &T) -> String {
     }
 }
 
-fn respond_error(request_id: &str, execution_id: &str, error_code: &str, msg: &str, started: Instant) {
+fn respond_error(
+    request_id: &str,
+    execution_id: &str,
+    error_code: &str,
+    msg: &str,
+    started: Instant,
+) {
     let status = if error_code == "PROCESS_TIMEOUT" {
         "timeout"
-    } else if matches!(error_code, "POLICY_DENIED" | "PATH_PROTECTED" | "PATH_OUTSIDE_WORKSPACE" | "PATH_INVALID") {
+    } else if matches!(
+        error_code,
+        "POLICY_DENIED" | "PATH_PROTECTED" | "PATH_OUTSIDE_WORKSPACE" | "PATH_INVALID"
+    ) {
         "denied"
     } else {
         "error"

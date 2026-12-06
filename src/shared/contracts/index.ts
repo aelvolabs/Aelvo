@@ -326,6 +326,15 @@ export const ServerCommandSchema = z.discriminatedUnion("type", [
     memoryFormationAllowed: z.boolean().optional(),
   }),
   z.object({ type: z.literal("voice.send_text"), text: z.string().trim().min(1).max(20_000) }),
+  z.object({ type: z.literal("productivity.tasks") }),
+  z.object({
+    type: z.literal("productivity.task.create"),
+    title: z.string().trim().min(1).max(300),
+    notes: z.string().max(4_000).optional(),
+    dueAt: z.string().max(40).optional(),
+    reminderAt: z.string().max(40).optional(),
+  }),
+  z.object({ type: z.literal("productivity.task.complete"), taskId: z.string().min(1).max(200) }),
 ]);
 export type ServerCommand = z.infer<typeof ServerCommandSchema>;
 
@@ -338,6 +347,7 @@ export type ServerResponse =
   | { type: "state"; runtime: Record<string, unknown> }
   | { type: "voice.state"; voice: Record<string, unknown> }
   | { type: "voice.devices"; devices: Record<string, unknown> }
+  | { type: "productivity.tasks"; tasks: unknown[]; reminders: unknown[] }
   | { type: "error"; error: { code: string; message: string } }
   | { type: "event"; event: RuntimeEvent };
 

@@ -3,6 +3,7 @@ import type { CredentialService } from "../security/credentials/service.js";
 import { AelvoError } from "../shared/errors/index.js";
 import { newId } from "../shared/ids.js";
 import type { Db } from "../storage/db.js";
+import type { IdTokenClaims, IdTokenVerifier } from "./oidc.js";
 import type {
   AccountStatus,
   ExternalMutationCertainty,
@@ -13,6 +14,7 @@ import type {
 
 export interface OAuthPkceRequest {
   readonly state: string;
+  readonly nonce: string;
   readonly codeVerifier: string;
   readonly codeChallenge: string;
   readonly authorizationUrl: string;
@@ -27,8 +29,10 @@ export interface OAuthTokenResponse {
   readonly refreshToken?: string;
   readonly expiresInSeconds?: number;
   readonly scope?: string;
-  readonly idTokenIssuer?: string;
-  readonly idTokenAudience?: string;
+  /** Raw id_token; only present for OIDC scopes. Treat as untrusted until verified. */
+  readonly idToken?: string;
+  /** Verified claims. Present only when a verifier accepted the id_token. */
+  readonly idTokenClaims?: IdTokenClaims;
 }
 
 export function createPkceAuthorizationRequest(options: {
@@ -46,6 +50,7 @@ export function createPkceAuthorizationRequest(options: {
   const verifier = randomBytes(32).toString("base64url");
   const challenge = createHash("sha256").update(verifier).digest("base64url");
   const state = randomBytes(24).toString("base64url");
+  const nonce = randomBytes(24).toString("base64url");
 
   const authUrl = new URL(options.authorizationEndpoint);
   authUrl.searchParams.set("response_type", "code");
@@ -55,9 +60,14 @@ export function createPkceAuthorizationRequest(options: {
   authUrl.searchParams.set("state", state);
   authUrl.searchParams.set("code_challenge", challenge);
   authUrl.searchParams.set("code_challenge_method", "S256");
+  authUrl.searchParams.set("nonce", nonce);
+  if (options.scopes.some((scope) => scope === "openid")) {
+    authUrl.searchParams.set("response_mode", "query");
+  }
 
   return {
     state,
+    nonce,
     codeVerifier: verifier,
     codeChallenge: challenge,
     authorizationUrl: authUrl.toString(),
@@ -69,7 +79,14 @@ export function createPkceAuthorizationRequest(options: {
 }
 
 export class OAuthPkceClient {
-  constructor(private readonly fetchFn: typeof fetch = fetch) {}
+  private readonly idTokenVerifier: IdTokenVerifier | undefined;
+
+  constructor(
+    private readonly fetchFn: typeof fetch = fetch,
+    options: { readonly idTokenVerifier?: IdTokenVerifier } = {},
+  ) {
+    this.idTokenVerifier = options.idTokenVerifier;
+  }
 
   async exchangeCode(options: {
     readonly pkce: OAuthPkceRequest;
@@ -116,13 +133,28 @@ export class OAuthPkceClient {
     if (!accessToken) {
       throw new AelvoError("PROVIDER_AUTH", "OAuth response missing access_token");
     }
+
+    const rawIdToken = typeof json["id_token"] === "string" ? json["id_token"] : undefined;
+    let idTokenClaims: IdTokenClaims | undefined;
+    if (rawIdToken !== undefined) {
+      // An id_token is identity evidence: it is either verified against the
+      // configured issuer keys, or rejected. It is never partially trusted.
+      if (this.idTokenVerifier === undefined) {
+        throw new AelvoError(
+          "PROVIDER_AUTH",
+          "Provider returned an id_token but no OIDC verifier is configured for this client",
+        );
+      }
+      idTokenClaims = await this.idTokenVerifier.verify(rawIdToken, { nonce: options.pkce.nonce });
+    }
+
     return {
       accessToken,
       ...(typeof json["refresh_token"] === "string" ? { refreshToken: json["refresh_token"] } : {}),
       ...(typeof json["expires_in"] === "number" ? { expiresInSeconds: json["expires_in"] } : {}),
       ...(typeof json["scope"] === "string" ? { scope: json["scope"] } : {}),
-      idTokenIssuer: issuer,
-      ...(audience ? { idTokenAudience: audience } : {}),
+      ...(rawIdToken === undefined ? {} : { idToken: rawIdToken }),
+      ...(idTokenClaims === undefined ? {} : { idTokenClaims }),
     };
   }
 

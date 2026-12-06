@@ -503,4 +503,30 @@ export const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS ext_mut_hash_idx ON external_mutations(account_id, operation, target_hash);
     `,
   },
+  {
+    version: 10,
+    name: "productivity_reminders_and_rotation",
+    sql: `
+      -- Rotation bookkeeping only. Secrets stay in the OS-backed credential
+      -- store; these columns carry non-secret state and fencing counters.
+      ALTER TABLE productivity_accounts ADD COLUMN rotation_generation INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE productivity_accounts ADD COLUMN rotation_required INTEGER NOT NULL DEFAULT 0;
+
+      -- Binds a personal task reminder or recurring briefing to the single M08
+      -- objective that owns its schedule. No separate timer authority exists.
+      CREATE TABLE IF NOT EXISTS productivity_schedule_bindings (
+        binding_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('reminder','briefing')),
+        source_id TEXT NOT NULL,
+        objective_id TEXT NOT NULL,
+        spec_hash TEXT NOT NULL,
+        spec_json TEXT NOT NULL DEFAULT '{}',
+        last_dispatched_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (kind, source_id)
+      );
+      CREATE INDEX IF NOT EXISTS prod_bindings_objective_idx ON productivity_schedule_bindings(objective_id);
+    `,
+  },
 ];

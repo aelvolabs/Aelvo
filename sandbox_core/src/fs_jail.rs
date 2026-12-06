@@ -1,9 +1,9 @@
 use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::fs::{self, File, OpenOptions};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// Monotonic counter used to make atomic-write temp filenames unique.
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -87,7 +87,9 @@ fn get_file_identity(path: &Path) -> Result<FileIdentity, String> {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x00000400;
     const INVALID_HANDLE_VALUE: isize = -1;
 
-    let path_str = path.as_os_str().to_str()
+    let path_str = path
+        .as_os_str()
+        .to_str()
         .ok_or_else(|| format!("Non-UTF-8 path: {}", path.display()))?;
 
     let wide: Vec<u16> = std::ffi::OsStr::new(path_str)
@@ -116,7 +118,9 @@ fn get_file_identity(path: &Path) -> Result<FileIdentity, String> {
 
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     let result = unsafe { GetFileInformationByHandle(handle, &mut info) };
-    unsafe { CloseHandle(handle); }
+    unsafe {
+        CloseHandle(handle);
+    }
 
     if result == 0 {
         return Err(format!(
@@ -170,9 +174,28 @@ fn is_windows_reserved_segment(seg: &str) -> bool {
     let stem = seg.split('.').next().unwrap_or(seg).to_ascii_lowercase();
     matches!(
         stem.as_str(),
-        "con" | "prn" | "aux" | "nul"
-            | "com1" | "com2" | "com3" | "com4" | "com5" | "com6" | "com7" | "com8" | "com9"
-            | "lpt1" | "lpt2" | "lpt3" | "lpt4" | "lpt5" | "lpt6" | "lpt7" | "lpt8" | "lpt9"
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
     )
 }
 
@@ -180,7 +203,10 @@ fn validate_lexical_path(requested: &str) -> Result<(), String> {
     if requested.trim().is_empty() {
         return Err("Path is empty.".into());
     }
-    if requested.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f) {
+    if requested
+        .chars()
+        .any(|c| (c as u32) < 0x20 || c as u32 == 0x7f)
+    {
         return Err("Path contains invalid control characters or null byte.".into());
     }
     let lower = requested.to_lowercase();
@@ -193,22 +219,30 @@ fn validate_lexical_path(requested: &str) -> Result<(), String> {
     {
         return Err("URL-encoded path traversal detected.".into());
     }
-    if requested.starts_with(r"\\?\") || requested.starts_with(r"\\.\") || requested.starts_with(r"\\") {
+    if requested.starts_with(r"\\?\")
+        || requested.starts_with(r"\\.\")
+        || requested.starts_with(r"\\")
+    {
         return Err("UNC and Windows device paths are not permitted.".into());
     }
     if cfg!(windows) {
         let bytes = requested.as_bytes();
-        let without_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            &requested[2..]
-        } else {
-            requested
-        };
+        let without_drive =
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                &requested[2..]
+            } else {
+                requested
+            };
         if without_drive.contains(':') {
             return Err("Alternate data streams are not supported.".into());
         }
     }
 
-    for (idx, seg) in requested.split(['/', '\\']).filter(|s| !s.is_empty()).enumerate() {
+    for (idx, seg) in requested
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .enumerate()
+    {
         let bytes = seg.as_bytes();
         if idx == 0 && bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
             continue;
@@ -221,11 +255,17 @@ fn validate_lexical_path(requested: &str) -> Result<(), String> {
                 return Err(format!("Reserved Windows device name in path: '{}'", seg));
             }
             if seg.ends_with(' ') || seg.ends_with('.') {
-                return Err(format!("Invalid trailing space or dot in path segment: '{}'", seg));
+                return Err(format!(
+                    "Invalid trailing space or dot in path segment: '{}'",
+                    seg
+                ));
             }
         }
         if is_protected_filename(seg) {
-            return Err(format!("Path segment '{}' is protected credential material", seg));
+            return Err(format!(
+                "Path segment '{}' is protected credential material",
+                seg
+            ));
         }
     }
     Ok(())
@@ -243,8 +283,14 @@ fn path_within(root: &Path, target: &Path) -> bool {
     let r = strip_prefix_win(root);
     let t = strip_prefix_win(target);
     if cfg!(windows) {
-        let rc: Vec<String> = r.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
-        let tc: Vec<String> = t.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect();
+        let rc: Vec<String> = r
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect();
+        let tc: Vec<String> = t
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect();
         tc.len() >= rc.len() && tc[..rc.len()] == rc[..]
     } else {
         t.starts_with(&r)
@@ -266,8 +312,14 @@ const INODE_WHITELIST_FILE: &str = ".aelvo_inode_whitelist";
 /// Directories that inode whitelist walk will skip (for performance).
 #[allow(dead_code)]
 const INODE_WALK_IGNORED_DIRS: &[&str] = &[
-    ".git", "__pycache__", "chroma_db", "backups", "node_modules",
-    ".venv", "dist", "target",
+    ".git",
+    "__pycache__",
+    "chroma_db",
+    "backups",
+    "node_modules",
+    ".venv",
+    "dist",
+    "target",
 ];
 
 #[allow(dead_code)]
@@ -282,7 +334,10 @@ fn load_whitelist_from_disk(workspace_root: &Path) -> Option<HashSet<FileId>> {
 }
 
 /// Save the inode whitelist to disk atomically (write to temp, then rename).
-fn save_whitelist_to_disk(workspace_root: &Path, whitelist: &HashSet<FileId>) -> Result<(), String> {
+fn save_whitelist_to_disk(
+    workspace_root: &Path,
+    whitelist: &HashSet<FileId>,
+) -> Result<(), String> {
     let path = workspace_root.join(INODE_WHITELIST_FILE);
     let arr: Vec<[u64; 2]> = whitelist.iter().map(|fid| [fid.0, fid.1]).collect();
     let json = serde_json::to_string(&arr)
@@ -337,11 +392,13 @@ impl FsJail {
         approved_directories: &[String],
         state_dir: Option<&str>,
     ) -> Result<Self, String> {
-        let ws = canonical_strip_verbatims(
-            Path::new(workspace_root)
-                .canonicalize()
-                .map_err(|e| format!("Failed to canonicalize workspace root '{}': {}", workspace_root, e))?,
-        );
+        let ws =
+            canonical_strip_verbatims(Path::new(workspace_root).canonicalize().map_err(|e| {
+                format!(
+                    "Failed to canonicalize workspace root '{}': {}",
+                    workspace_root, e
+                )
+            })?);
         let rr = canonical_strip_verbatims(
             Path::new(repo_root)
                 .canonicalize()
@@ -369,7 +426,10 @@ impl FsJail {
 
     fn is_authorized_canonical(&self, path: &Path) -> bool {
         path_within(&self.workspace_root, path)
-            || self.approved_directories.iter().any(|root| path_within(root, path))
+            || self
+                .approved_directories
+                .iter()
+                .any(|root| path_within(root, path))
     }
 
     /// Inspect existing ancestors along `unresolved` to detect symlink/junction escapes
@@ -380,11 +440,13 @@ impl FsJail {
         for _ in 0..64 {
             if let Ok(lmeta) = fs::symlink_metadata(&cursor) {
                 if lmeta.file_type().is_symlink() {
-                    let target = canonical_strip_verbatims(
-                        cursor.canonicalize().map_err(|e| {
-                            format!("Symbolic link target cannot be verified '{}': {}", cursor.display(), e)
-                        })?,
-                    );
+                    let target = canonical_strip_verbatims(cursor.canonicalize().map_err(|e| {
+                        format!(
+                            "Symbolic link target cannot be verified '{}': {}",
+                            cursor.display(),
+                            e
+                        )
+                    })?);
                     if starts_inside_ws && !self.is_authorized_canonical(&target) {
                         return Err(format!(
                             "Symbolic link / junction escapes workspace boundary: '{}' -> '{}'",
@@ -571,7 +633,10 @@ impl FsJail {
         if resolved.exists() {
             let ident = get_file_identity(&resolved)?;
             if ident.is_reparse {
-                return Err(format!("Symbolic links/reparse points cannot be accessed directly: '{}'", requested_path));
+                return Err(format!(
+                    "Symbolic links/reparse points cannot be accessed directly: '{}'",
+                    requested_path
+                ));
             }
             if resolved.is_file() && ident.nlink > 1 {
                 return Err(format!(
@@ -640,7 +705,10 @@ impl FsJail {
             const INVALID_HANDLE_VALUE: isize = -1;
 
             let path_str = path.to_str().ok_or_else(|| "Non-UTF-8 path".to_string())?;
-            let wide: Vec<u16> = std::ffi::OsStr::new(path_str).encode_wide().chain(Some(0)).collect();
+            let wide: Vec<u16> = std::ffi::OsStr::new(path_str)
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
             let handle = unsafe {
                 CreateFileW(
                     wide.as_ptr(),
@@ -657,38 +725,63 @@ impl FsJail {
             }
             let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
             if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
-                unsafe { CloseHandle(handle); }
+                unsafe {
+                    CloseHandle(handle);
+                }
                 return Err("Failed to inspect open file handle".into());
             }
-            if (info.file_attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 {
-                unsafe { CloseHandle(handle); }
-                return Err("Handle validation failed: target is a directory or reparse point".into());
+            if (info.file_attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
+                != 0
+            {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Err(
+                    "Handle validation failed: target is a directory or reparse point".into(),
+                );
             }
             if info.n_number_of_links > 1 {
-                unsafe { CloseHandle(handle); }
+                unsafe {
+                    CloseHandle(handle);
+                }
                 return Err("Handle validation failed: hard-linked files are rejected".into());
             }
             let mut buf = vec![0u16; 1024];
-            let len = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
+            let len =
+                unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
             if len == 0 || len as usize >= buf.len() {
-                unsafe { CloseHandle(handle); }
+                unsafe {
+                    CloseHandle(handle);
+                }
                 return Err("Failed to query final canonical handle path".into());
             }
             let final_str = String::from_utf16_lossy(&buf[..len as usize]);
             if final_str.starts_with(r"\\?\UNC\") {
-                unsafe { CloseHandle(handle); }
+                unsafe {
+                    CloseHandle(handle);
+                }
                 return Err("Handle final path resolved to UNC share (rejected)".into());
             }
             let final_path = canonical_strip_verbatims(PathBuf::from(final_str));
             if let Some(name) = final_path.file_name().and_then(|n| n.to_str()) {
                 if is_protected_filename(name) {
-                    unsafe { CloseHandle(handle); }
-                    return Err(format!("Handle final path '{}' is protected credential material", final_path.display()));
+                    unsafe {
+                        CloseHandle(handle);
+                    }
+                    return Err(format!(
+                        "Handle final path '{}' is protected credential material",
+                        final_path.display()
+                    ));
                 }
             }
             if !self.is_authorized_canonical(&final_path) {
-                unsafe { CloseHandle(handle); }
-                return Err(format!("Handle final path '{}' escapes authorized workspace", final_path.display()));
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Err(format!(
+                    "Handle final path '{}' escapes authorized workspace",
+                    final_path.display()
+                ));
             }
             Ok(unsafe { File::from_raw_handle(handle as RawHandle) })
         }
@@ -701,7 +794,9 @@ impl FsJail {
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(path)
                 .map_err(|e| format!("Failed to open file safely '{}': {}", path.display(), e))?;
-            let meta = file.metadata().map_err(|e| format!("fstat failed: {}", e))?;
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("fstat failed: {}", e))?;
             if !meta.is_file() {
                 return Err("Opened descriptor is not a regular file".into());
             }
@@ -729,7 +824,8 @@ impl FsJail {
 
 /// Extract a validated path from request params and resolve it through the jail.
 pub fn extract_path<'a>(req: &'a Request, jail: &FsJail) -> Result<(PathBuf, &'a str), String> {
-    let path_str = req.params
+    let path_str = req
+        .params
         .get("path")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "Missing required 'path' parameter".to_string())?;
@@ -745,7 +841,10 @@ pub fn extract_path<'a>(req: &'a Request, jail: &FsJail) -> Result<(PathBuf, &'a
 pub fn read_file(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
     let (safe_path, _original) = extract_path(req, jail)?;
     if !safe_path.is_file() {
-        return Err(format!("Not a file or does not exist: {}", safe_path.display()));
+        return Err(format!(
+            "Not a file or does not exist: {}",
+            safe_path.display()
+        ));
     }
 
     let file = jail.open_verified_read(&safe_path)?;
@@ -782,17 +881,22 @@ pub fn read_file(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
 pub fn read_range(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
     let (safe_path, _original) = extract_path(req, jail)?;
 
-    let start = req.params
+    let start = req
+        .params
         .get("start_line")
         .and_then(|v| v.as_u64())
         .unwrap_or(1) as usize;
-    let end = req.params
+    let end = req
+        .params
         .get("end_line")
         .and_then(|v| v.as_u64())
         .unwrap_or(usize::MAX as u64) as usize;
 
     if !safe_path.is_file() {
-        return Err(format!("Not a file or does not exist: {}", safe_path.display()));
+        return Err(format!(
+            "Not a file or does not exist: {}",
+            safe_path.display()
+        ));
     }
 
     let file = jail.open_verified_read(&safe_path)?;
@@ -811,7 +915,9 @@ pub fn read_range(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
         return Ok(RunResult {
             data: Some(json!({"content": ""})),
             logs: format!("Read file range (empty file): {:?}", safe_path),
-            audit: Some(json!({"resolved_path": safe_path.to_string_lossy(), "handle_verified": true})),
+            audit: Some(
+                json!({"resolved_path": safe_path.to_string_lossy(), "handle_verified": true}),
+            ),
         });
     }
 
@@ -821,7 +927,9 @@ pub fn read_range(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
     if start_idx >= end_idx {
         return Err(format!(
             "Invalid line range: start={} must be less than end={} (file has {} lines)",
-            start, end, lines.len()
+            start,
+            end,
+            lines.len()
         ));
     }
 
@@ -829,7 +937,12 @@ pub fn read_range(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
 
     Ok(RunResult {
         data: Some(json!({"content": sliced, "start_line": start_idx + 1, "end_line": end_idx})),
-        logs: format!("Read file range {:?} (lines {}-{})", safe_path, start_idx + 1, end_idx),
+        logs: format!(
+            "Read file range {:?} (lines {}-{})",
+            safe_path,
+            start_idx + 1,
+            end_idx
+        ),
         audit: Some(json!({
             "resolved_path": safe_path.to_string_lossy(),
             "start_line": start_idx + 1,
@@ -841,14 +954,23 @@ pub fn read_range(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
 
 fn write_atomic_verified(jail: &FsJail, safe_path: &Path, content: &str) -> Result<(), String> {
     use std::io::Write;
-    let parent = safe_path.parent().ok_or_else(|| "Target has no parent directory".to_string())?;
+    let parent = safe_path
+        .parent()
+        .ok_or_else(|| "Target has no parent directory".to_string())?;
     if !parent.exists() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create parent directories for '{}': {}", safe_path.display(), e))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Failed to create parent directories for '{}': {}",
+                safe_path.display(),
+                e
+            )
+        })?;
     }
     // Re-verify parent & existing destination before committing.
     let canon_parent = canonical_strip_verbatims(
-        parent.canonicalize().map_err(|e| format!("Parent verification failed: {}", e))?,
+        parent
+            .canonicalize()
+            .map_err(|e| format!("Parent verification failed: {}", e))?,
     );
     if !jail.is_authorized_canonical(&canon_parent) {
         return Err("Parent directory escaped workspace before atomic write".into());
@@ -884,7 +1006,11 @@ fn write_atomic_verified(jail: &FsJail, safe_path: &Path, content: &str) -> Resu
     }
     if let Err(e) = fs::rename(&temp_path, safe_path) {
         let _ = fs::remove_file(&temp_path);
-        return Err(format!("Failed to finalize write to '{}': {}", safe_path.display(), e));
+        return Err(format!(
+            "Failed to finalize write to '{}': {}",
+            safe_path.display(),
+            e
+        ));
     }
     jail.add_file_to_whitelist(safe_path);
     Ok(())
@@ -896,16 +1022,21 @@ pub fn write_file(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
     }
 
     let (safe_path, original) = extract_path(req, jail)?;
-    let content = req.params
+    let content = req
+        .params
         .get("content")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let overwrite = req.params
+    let overwrite = req
+        .params
         .get("overwrite")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
     if !overwrite && safe_path.exists() {
-        return Err(format!("File already exists and overwrite=false: '{}'", original));
+        return Err(format!(
+            "File already exists and overwrite=false: '{}'",
+            original
+        ));
     }
 
     write_atomic_verified(jail, &safe_path, content)?;
@@ -928,12 +1059,14 @@ pub fn edit_file_block(req: &Request, jail: &FsJail) -> Result<RunResult, String
 
     let (safe_path, _original) = extract_path(req, jail)?;
 
-    let target = req.params
+    let target = req
+        .params
         .get("old_block")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "Missing required 'old_block' parameter".to_string())?;
 
-    let replacement = req.params
+    let replacement = req
+        .params
         .get("new_block")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "Missing required 'new_block' parameter".to_string())?;
@@ -943,7 +1076,10 @@ pub fn edit_file_block(req: &Request, jail: &FsJail) -> Result<RunResult, String
     }
 
     if !safe_path.is_file() {
-        return Err(format!("Not a file or does not exist: {}", safe_path.display()));
+        return Err(format!(
+            "Not a file or does not exist: {}",
+            safe_path.display()
+        ));
     }
 
     let file = jail.open_verified_read(&safe_path)?;
@@ -989,24 +1125,40 @@ pub fn delete_file(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
         return Err("Cannot delete the workspace root directory.".into());
     }
 
-    let lmeta = fs::symlink_metadata(&safe_path)
-        .map_err(|e| format!("File does not exist or cannot inspect '{}': {}", safe_path.display(), e))?;
+    let lmeta = fs::symlink_metadata(&safe_path).map_err(|e| {
+        format!(
+            "File does not exist or cannot inspect '{}': {}",
+            safe_path.display(),
+            e
+        )
+    })?;
     if lmeta.file_type().is_symlink() {
         return Err("Refusing to delete symbolic link or junction target".into());
     }
 
-    let recursive = req.params
+    let recursive = req
+        .params
         .get("recursive")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
     if safe_path.is_dir() {
         if !recursive {
-            fs::remove_dir(&safe_path)
-                .map_err(|e| format!("Failed to remove directory '{}': {}", safe_path.display(), e))?;
+            fs::remove_dir(&safe_path).map_err(|e| {
+                format!(
+                    "Failed to remove directory '{}': {}",
+                    safe_path.display(),
+                    e
+                )
+            })?;
         } else {
-            fs::remove_dir_all(&safe_path)
-                .map_err(|e| format!("Failed to delete directory '{}': {}", safe_path.display(), e))?;
+            fs::remove_dir_all(&safe_path).map_err(|e| {
+                format!(
+                    "Failed to delete directory '{}': {}",
+                    safe_path.display(),
+                    e
+                )
+            })?;
         }
     } else {
         fs::remove_file(&safe_path)
@@ -1045,7 +1197,9 @@ pub fn list_directory(req: &Request, jail: &FsJail) -> Result<RunResult, String>
     let entries: Vec<String> = fs::read_dir(&safe_path)
         .map_err(|e| format!("Failed to read directory '{}': {}", safe_path.display(), e))?
         .filter_map(|entry| {
-            entry.ok().map(|e| e.file_name().to_string_lossy().to_string())
+            entry
+                .ok()
+                .map(|e| e.file_name().to_string_lossy().to_string())
         })
         .collect();
 
@@ -1055,7 +1209,11 @@ pub fn list_directory(req: &Request, jail: &FsJail) -> Result<RunResult, String>
             "entries": entries,
             "count": entries.len(),
         })),
-        logs: format!("Listed directory: {:?} ({} entries)", safe_path, entries.len()),
+        logs: format!(
+            "Listed directory: {:?} ({} entries)",
+            safe_path,
+            entries.len()
+        ),
         audit: Some(json!({"resolved_path": safe_path.to_string_lossy()})),
     })
 }
@@ -1066,8 +1224,8 @@ pub fn list_directory(req: &Request, jail: &FsJail) -> Result<RunResult, String>
 
 /// Source file extensions that search_code will scan.
 const SOURCE_EXTENSIONS: &[&str] = &[
-    "py", "ts", "tsx", "js", "jsx", "json", "md", "yaml", "yml",
-    "toml", "rs", "go", "html", "css", "sql",
+    "py", "ts", "tsx", "js", "jsx", "json", "md", "yaml", "yml", "toml", "rs", "go", "html", "css",
+    "sql",
 ];
 
 /// Maximum file size (in bytes) that search_code will read (10 MB).
@@ -1075,8 +1233,14 @@ const MAX_SEARCH_FILE_SIZE: u64 = 10 * 1024 * 1024;
 
 /// Directories that search_code and find_files will skip.
 const IGNORED_DIRS: &[&str] = &[
-    ".git", "__pycache__", "chroma_db", "backups", "node_modules",
-    ".venv", "dist", "target",
+    ".git",
+    "__pycache__",
+    "chroma_db",
+    "backups",
+    "node_modules",
+    ".venv",
+    "dist",
+    "target",
 ];
 
 /// Recursively walk a directory within the jail, returning relative paths of files.
@@ -1113,7 +1277,9 @@ fn walk_workspace(
             format!("{}/{}", prefix, name)
         };
 
-        let ft = entry.file_type().map_err(|e| format!("Failed to get file type: {}", e))?;
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("Failed to get file type: {}", e))?;
         if ft.is_dir() {
             walk_workspace(jail, &entry.path(), &rel_path, max_results, results)?;
         } else {
@@ -1128,20 +1294,26 @@ pub fn grep_file(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
     let (safe_path, _original) = extract_path(req, jail)?;
 
     if !safe_path.is_file() {
-        return Err(format!("Not a file or does not exist: {}", safe_path.display()));
+        return Err(format!(
+            "Not a file or does not exist: {}",
+            safe_path.display()
+        ));
     }
 
-    let pattern = req.params
+    let pattern = req
+        .params
         .get("pattern")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "Missing required 'pattern' parameter".to_string())?;
 
-    let case_sensitive = req.params
+    let case_sensitive = req
+        .params
         .get("case_sensitive")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let max_matches = req.params
+    let max_matches = req
+        .params
         .get("max_matches")
         .and_then(|v| v.as_u64())
         .unwrap_or(100) as usize;
@@ -1182,7 +1354,12 @@ pub fn grep_file(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
             "match_count": matches.len(),
             "path": safe_path.to_string_lossy(),
         })),
-        logs: format!("Grep '{}' in {:?}: {} match(es)", pattern, safe_path, matches.len()),
+        logs: format!(
+            "Grep '{}' in {:?}: {} match(es)",
+            pattern,
+            safe_path,
+            matches.len()
+        ),
         audit: Some(json!({
             "path": safe_path.to_string_lossy(),
             "pattern": pattern,
@@ -1193,12 +1370,14 @@ pub fn grep_file(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
 
 /// Search source files across the workspace for a text query.
 pub fn search_code(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
-    let query = req.params
+    let query = req
+        .params
         .get("query")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "Missing required 'query' parameter".to_string())?;
 
-    let max_matches = req.params
+    let max_matches = req
+        .params
         .get("max_matches")
         .and_then(|v| v.as_u64())
         .unwrap_or(100) as usize;
@@ -1211,13 +1390,7 @@ pub fn search_code(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
 
     // Walk workspace collecting source files
     let mut all_files = Vec::new();
-    walk_workspace(
-        jail,
-        jail.workspace_root(),
-        "",
-        usize::MAX,
-        &mut all_files,
-    )?;
+    walk_workspace(jail, jail.workspace_root(), "", usize::MAX, &mut all_files)?;
 
     let mut matches: Vec<serde_json::Value> = Vec::new();
     for rel_path in &all_files {
@@ -1268,7 +1441,12 @@ pub fn search_code(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
             "match_count": matches.len(),
             "query": query,
         })),
-        logs: format!("Search code for '{}': {} match(es) in {} file(s)", query, matches.len(), all_files.len()),
+        logs: format!(
+            "Search code for '{}': {} match(es) in {} file(s)",
+            query,
+            matches.len(),
+            all_files.len()
+        ),
         audit: Some(json!({
             "query": query,
             "match_count": matches.len(),
@@ -1279,12 +1457,14 @@ pub fn search_code(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
 
 /// Find files by glob pattern within the workspace jail.
 pub fn find_files(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
-    let pattern = req.params
+    let pattern = req
+        .params
         .get("pattern")
         .and_then(|v| v.as_str())
         .unwrap_or("*");
 
-    let max_results = req.params
+    let max_results = req
+        .params
         .get("max_results")
         .and_then(|v| v.as_u64())
         .unwrap_or(200) as usize;
@@ -1300,12 +1480,14 @@ pub fn find_files(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
 
     // Filter by glob pattern (simple fnmatch-style matching)
     let pattern_lower = pattern.to_lowercase();
-    let matching: Vec<String> = all_files.into_iter()
+    let matching: Vec<String> = all_files
+        .into_iter()
         .filter(|f| {
             let f_lower = f.to_lowercase();
             // Match against both the full relative path and the file name
             glob_match(&pattern_lower, &f_lower)
-                || Path::new(f).file_name()
+                || Path::new(f)
+                    .file_name()
                     .and_then(|n| n.to_str())
                     .map(|n| glob_match(&pattern_lower, &n.to_lowercase()))
                     .unwrap_or(false)
@@ -1319,7 +1501,11 @@ pub fn find_files(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
             "count": matching.len(),
             "pattern": pattern,
         })),
-        logs: format!("Find files matching '{}': {} result(s)", pattern, matching.len()),
+        logs: format!(
+            "Find files matching '{}': {} result(s)",
+            pattern,
+            matching.len()
+        ),
         audit: Some(json!({
             "pattern": pattern,
             "count": matching.len(),
@@ -1343,7 +1529,7 @@ fn glob_match(pattern: &str, name: &str) -> bool {
                 if pat_chars.peek() == Some(&'*') {
                     // '**' pattern — consume both stars and match everything
                     pat_chars.next(); // consume second '*'
-                    // Skip any following '/' in pattern
+                                      // Skip any following '/' in pattern
                     if pat_chars.peek() == Some(&'/') {
                         pat_chars.next();
                     }
@@ -1370,7 +1556,8 @@ fn glob_match(pattern: &str, name: &str) -> bool {
                 let rest_name: String = name_chars.collect();
                 // Try matching the rest at each position (excluding path separators in single segment)
                 // Use char_indices to safely handle multi-byte UTF-8 characters
-                let mut byte_positions: Vec<usize> = rest_name.char_indices().map(|(i, _)| i).collect();
+                let mut byte_positions: Vec<usize> =
+                    rest_name.char_indices().map(|(i, _)| i).collect();
                 byte_positions.push(rest_name.len()); // Include end-of-string position
                 for byte_i in byte_positions {
                     // If there's a '/' in the slice before byte_i, skip (single * doesn't cross dirs)
@@ -1391,7 +1578,7 @@ fn glob_match(pattern: &str, name: &str) -> bool {
                 continue;
             }
             (Some(p), Some(c)) => {
-                if p.to_ascii_lowercase() != c.to_ascii_lowercase() {
+                if !p.eq_ignore_ascii_case(&c) {
                     return false;
                 }
             }
@@ -1401,12 +1588,14 @@ fn glob_match(pattern: &str, name: &str) -> bool {
 
 /// Generate a project directory tree within the jail.
 pub fn project_tree(req: &Request, jail: &FsJail) -> Result<RunResult, String> {
-    let max_depth = req.params
+    let max_depth = req
+        .params
         .get("max_depth")
         .and_then(|v| v.as_u64())
         .unwrap_or(2) as usize;
 
-    let max_entries = req.params
+    let max_entries = req
+        .params
         .get("max_entries")
         .and_then(|v| v.as_u64())
         .unwrap_or(300) as usize;
@@ -1556,9 +1745,8 @@ mod tests {
 
     fn make_jail() -> TestJail {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "aelvo_fsjail_test_{}_{}", std::process::id(), seq
-        ));
+        let root =
+            std::env::temp_dir().join(format!("aelvo_fsjail_test_{}_{}", std::process::id(), seq));
         fs::create_dir_all(&root).expect("create temp workspace");
         let root_str = root.to_str().expect("utf8 temp path");
         let jail = FsJail::new(root_str, root_str).expect("jail construction");
@@ -1573,7 +1761,7 @@ mod tests {
             "%2e%2e/etc/passwd",
             "..%2fetc/passwd",
             "..%5cetc/passwd",
-            "src/..%2fetc/passwd",  // mixed with a benign prefix
+            "src/..%2fetc/passwd", // mixed with a benign prefix
         ] {
             let err = jail.resolve_and_verify(path).unwrap_err();
             assert!(
@@ -1591,7 +1779,7 @@ mod tests {
             "%252e%252e/etc/passwd",
             "..%252fetc/passwd",
             "..%255cetc/passwd",
-            "a/%252e%252e/b",  // embedded double-encoded dot-dot
+            "a/%252e%252e/b", // embedded double-encoded dot-dot
         ] {
             let err = jail.resolve_and_verify(path).unwrap_err();
             assert!(
@@ -1659,11 +1847,25 @@ mod tests {
         fs::hard_link(&target, &link).expect("create hardlink");
 
         let err = jail.resolve_and_verify("hardlink.txt").unwrap_err();
-        assert!(err.contains("Hard link"), "expected hard link error, got: {err}");
+        assert!(
+            err.contains("Hard link"),
+            "expected hard link error, got: {err}"
+        );
 
-        for protected in [".env", ".env.local", "bridge-token", "aelvo.db", "id_rsa", "secret.pem", ".npmrc"] {
+        for protected in [
+            ".env",
+            ".env.local",
+            "bridge-token",
+            "aelvo.db",
+            "id_rsa",
+            "secret.pem",
+            ".npmrc",
+        ] {
             let p_err = jail.resolve_and_verify(protected).unwrap_err();
-            assert!(p_err.contains("protected") || p_err.contains("Protected"), "expected protected denial for {protected}, got: {p_err}");
+            assert!(
+                p_err.contains("protected") || p_err.contains("Protected"),
+                "expected protected denial for {protected}, got: {p_err}"
+            );
         }
     }
 
@@ -1714,7 +1916,17 @@ mod tests {
     fn windows_ads_and_reserved_names_are_blocked() {
         let tj = make_jail();
         let jail = &tj.jail;
-        for bad in ["notes.txt:stream", r"C:\temp\file.txt:hidden", "CON", "nul.txt", "sub/lpt1.log", "bad.", "bad ", r"\\server\share\a.txt", r"\\?\C:\foo.txt"] {
+        for bad in [
+            "notes.txt:stream",
+            r"C:\temp\file.txt:hidden",
+            "CON",
+            "nul.txt",
+            "sub/lpt1.log",
+            "bad.",
+            "bad ",
+            r"\\server\share\a.txt",
+            r"\\?\C:\foo.txt",
+        ] {
             let res = jail.resolve_and_verify(bad);
             assert!(res.is_err(), "expected Windows lexical denial for {bad}");
         }

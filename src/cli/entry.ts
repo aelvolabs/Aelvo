@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { loadConfig, describeConfig, loadLocalEnvFile } from "../config/index.js";
@@ -76,7 +76,8 @@ Usage: aelvo <command> [options]
 Commands:
   run <request>              Run one governed turn (prompts for approvals in a TTY)
   chat                       Interactive multi-turn session
-  serve                      Start the authenticated local WebSocket bridge
+  serve [--desktop]          Start the authenticated local WebSocket bridge
+  productivity accounts|tasks|reminders|briefing|sync|recommendations|meeting|connect|disconnect|refresh
   doctor [--network] [--json]  Report verified environment checks
   memory list|search|remember|correct|delete|export
   credential set|list|check|delete|import-env
@@ -91,7 +92,9 @@ Commands:
 Environment:
   AELVO_MODEL, AELVO_LIVE_MODEL, AELVO_LIVE_VOICE,
   GEMINI_API_KEY|GOOGLE_API_KEY, AELVO_DATA_DIR, AELVO_WORKSPACE,
-  AELVO_LOG_LEVEL, AELVO_ORIGINS, AELVO_ALLOW_PROCESS_EXEC, AELVO_ALLOW_NETWORK_TOOLS
+  AELVO_LOG_LEVEL, AELVO_ORIGINS, AELVO_ALLOW_PROCESS_EXEC, AELVO_ALLOW_NETWORK_TOOLS,
+  AELVO_PORT (0 = ephemeral), AELVO_GOOGLE_OAUTH_CLIENT_ID,
+  AELVO_MS_OAUTH_CLIENT_ID, AELVO_MS_TENANT_ID
 `;
 
 async function promptApproval(approval: ApprovalRequest): Promise<boolean> {
@@ -389,7 +392,7 @@ async function commandChat(app: AelvoApplication): Promise<number> {
   }
 }
 
-async function commandServe(app: AelvoApplication): Promise<number> {
+async function commandServe(app: AelvoApplication, options: { desktop?: boolean } = {}): Promise<number> {
   const bridge = await startBridge({
     runtime: {
       startRun: (input, hooks, sessionId) => app.startRun(input, hooks ?? {}, sessionId),
@@ -414,6 +417,9 @@ async function commandServe(app: AelvoApplication): Promise<number> {
       voiceState: () => app.voice.snapshot() as unknown as Record<string, unknown>,
       subscribeVoice: (listener) =>
         app.voice.onStateChange((snap) => listener(snap as unknown as Record<string, unknown>)),
+      productivityTasks: () => app.productivityTasks(),
+      createProductivityTask: async (input) => app.createProductivityTask(input),
+      completeProductivityTask: async (taskId) => app.completeProductivityTask(taskId),
     },
     audit: app.audit,
     logger: app.logger,
@@ -422,6 +428,10 @@ async function commandServe(app: AelvoApplication): Promise<number> {
     allowedOrigins: app.config.server.allowedOrigins,
     dataDir: app.config.dataDir,
   });
+
+  // One scheduler authority: the M08 runtime owns objective timing, reminders,
+  // briefings, due local tasks and autonomous work.
+  app.autonomy.start();
 
   const timer = setInterval(() => {
     void (async () => {
@@ -436,15 +446,54 @@ async function commandServe(app: AelvoApplication): Promise<number> {
   }, 30_000);
   timer.unref();
 
-  print({ url: bridge.url, tokenPath: join(app.config.dataDir, "bridge-token") }, true);
+  const runtimeInfoPath = join(app.config.dataDir, "runtime-info.json");
+  if (options.desktop === true) {
+    // The desktop shell polls this file and probes /healthz. It contains no
+    // secret; the bridge token stays in its 0600 file for the shell to read.
+    writeFileSync(
+      runtimeInfoPath,
+      JSON.stringify({
+        service: "aelvo-runtime",
+        pid: process.pid,
+        port: bridge.port,
+        url: bridge.url,
+        startedAt: new Date().toISOString(),
+      }),
+      { encoding: "utf8", mode: 0o600 },
+    );
+  }
+
+  print(
+    options.desktop === true
+      ? { url: bridge.url, runtimeInfoPath }
+      : { url: bridge.url, tokenPath: join(app.config.dataDir, "bridge-token") },
+    true,
+  );
+  let shuttingDown = false;
   const shutdown = async (): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     clearInterval(timer);
+    try {
+      rmSync(runtimeInfoPath, { force: true });
+    } catch {
+      // Best effort: a stale readiness file is rejected by pid verification.
+    }
     await bridge.close();
     app.close();
     process.exit(EXIT_OK);
   };
   process.on("SIGINT", () => void shutdown());
   process.on("SIGTERM", () => void shutdown());
+  if (options.desktop === true) {
+    // The owning desktop process requests a graceful stop over stdin so the
+    // database and native workers are closed cleanly instead of being killed.
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk: string) => {
+      if (chunk.includes("shutdown")) void shutdown();
+    });
+    process.stdin.resume();
+  }
   await new Promise<void>(() => {
     // Run until a signal arrives.
   });
@@ -489,7 +538,7 @@ async function main(argv: string[]): Promise<number> {
       case "chat":
         return await commandChat(app);
       case "serve":
-        return await commandServe(app);
+        return await commandServe(app, { desktop: args.flags.desktop === true });
       case "doctor": {
         const checks = await runDiagnostics(app, { network: args.flags.network === true });
         if (asJson) {
@@ -783,6 +832,41 @@ async function main(argv: string[]): Promise<number> {
             print(await app.productivity.syncEmail(accountId), asJson);
             return EXIT_OK;
           }
+          case "reminders": {
+            print(app.reminders.listBindings(), asJson);
+            return EXIT_OK;
+          }
+          case "connect": {
+            const provider = args.positional[1];
+            if (provider !== "google" && provider !== "microsoft") {
+              process.stderr.write("usage: aelvo productivity connect <google|microsoft> [--json]\n");
+              return EXIT_USAGE;
+            }
+            const pending = await app.beginAccountConnection(provider, {
+              onAuthorizationUrl: (url) => process.stdout.write(`Authorize AELVO in your browser:\n${url}\n`),
+            });
+            const result = await pending.completed;
+            print(result, asJson);
+            return EXIT_OK;
+          }
+          case "disconnect": {
+            const accountId = args.positional[1];
+            if (!accountId) {
+              process.stderr.write("usage: aelvo productivity disconnect <accountId> [--json]\n");
+              return EXIT_USAGE;
+            }
+            print(await app.disconnectAccount(accountId), asJson);
+            return EXIT_OK;
+          }
+          case "refresh": {
+            const accountId = args.positional[1];
+            if (!accountId) {
+              process.stderr.write("usage: aelvo productivity refresh <accountId> [--json]\n");
+              return EXIT_USAGE;
+            }
+            print(await app.refreshAccountToken(accountId), asJson);
+            return EXIT_OK;
+          }
           case "recommendations": {
             const briefing = await app.productivity.generateDailyBriefing();
             print(deriveProductivityRecommendations(briefing), asJson);
@@ -800,7 +884,7 @@ async function main(argv: string[]): Promise<number> {
           }
           default:
             process.stderr.write(
-              "usage: aelvo productivity accounts|tasks|briefing|sync|recommendations|meeting [--json]\n",
+              "usage: aelvo productivity accounts|tasks|reminders|briefing|sync|recommendations|meeting|connect|disconnect|refresh [--json]\n",
             );
             return EXIT_USAGE;
         }

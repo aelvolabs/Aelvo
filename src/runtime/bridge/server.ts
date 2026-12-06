@@ -46,6 +46,14 @@ export interface BridgeRuntime {
   voiceSendText?(text: string): Promise<void>;
   voiceState?(): Record<string, unknown>;
   subscribeVoice?(listener: (voice: Record<string, unknown>) => void): () => void;
+  productivityTasks?(): { tasks: unknown[]; reminders: unknown[] };
+  createProductivityTask?(input: {
+    title: string;
+    notes?: string;
+    dueAt?: string;
+    reminderAt?: string;
+  }): Promise<unknown>;
+  completeProductivityTask?(taskId: string): Promise<unknown>;
 }
 
 export interface BridgeOptions {
@@ -122,7 +130,24 @@ export async function startBridge(options: BridgeOptions): Promise<BridgeHandle>
     ...(options.scopedTokens ?? []),
   ];
 
-  const httpServer: Server = createServer((_request, response) => {
+  const httpServer: Server = createServer((request, response) => {
+    // Readiness probe for the owning desktop shell. It exposes no state beyond
+    // liveness and protocol version, and never echoes credentials.
+    if (request.method === "GET" && request.url === "/healthz") {
+      response.writeHead(200, {
+        "content-type": "application/json",
+        "cache-control": "no-store",
+      });
+      response.end(
+        JSON.stringify({
+          ok: true,
+          service: "aelvo-bridge",
+          protocol: 1,
+          pid: process.pid,
+        }),
+      );
+      return;
+    }
     response.writeHead(426, { "content-type": "text/plain" });
     response.end("AELVO bridge requires a WebSocket connection");
   });
@@ -446,6 +471,36 @@ export async function startBridge(options: BridgeOptions): Promise<BridgeHandle>
               }
               await options.runtime.voiceSendText(command.data.text);
               break;
+            case "productivity.tasks":
+              if (!requireScope(state, "read", "bridge.productivity.tasks") || !options.runtime.productivityTasks) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Productivity state unavailable"));
+                return;
+              }
+              send(ws, { type: "productivity.tasks", ...options.runtime.productivityTasks() });
+              break;
+            case "productivity.task.create": {
+              if (!requireScope(state, "execute", "bridge.productivity.task.create") || !options.runtime.createProductivityTask) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Client lacks execute permission for task creation"));
+                return;
+              }
+              await options.runtime.createProductivityTask({
+                title: command.data.title,
+                ...(command.data.notes === undefined ? {} : { notes: command.data.notes }),
+                ...(command.data.dueAt === undefined ? {} : { dueAt: command.data.dueAt }),
+                ...(command.data.reminderAt === undefined ? {} : { reminderAt: command.data.reminderAt }),
+              });
+              send(ws, { type: "productivity.tasks", ...(options.runtime.productivityTasks?.() ?? { tasks: [], reminders: [] }) });
+              break;
+            }
+            case "productivity.task.complete": {
+              if (!requireScope(state, "execute", "bridge.productivity.task.complete") || !options.runtime.completeProductivityTask) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Task completion unavailable"));
+                return;
+              }
+              await options.runtime.completeProductivityTask(command.data.taskId);
+              send(ws, { type: "productivity.tasks", ...(options.runtime.productivityTasks?.() ?? { tasks: [], reminders: [] }) });
+              break;
+            }
           }
         } catch (error) {
           sendError(ws, error);

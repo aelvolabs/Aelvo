@@ -13,7 +13,12 @@ const EnvSchema = z.object({
   AELVO_LIVE_VOICE: z.string().min(1).max(100).optional(),
   AELVO_LOG_LEVEL: z.enum(["trace", "debug", "info", "warn", "error", "fatal"]).default("info"),
   AELVO_HOST: z.string().default("127.0.0.1"),
-  AELVO_PORT: z.coerce.number().int().min(1).max(65_535).default(4317),
+  // 0 requests an ephemeral loopback port, which the desktop shell uses so two
+  // installations never contend for a fixed port.
+  AELVO_PORT: z.coerce.number().int().min(0).max(65_535).default(4317),
+  AELVO_GOOGLE_OAUTH_CLIENT_ID: z.string().min(1).optional(),
+  AELVO_MS_OAUTH_CLIENT_ID: z.string().min(1).optional(),
+  AELVO_MS_TENANT_ID: z.string().min(1).optional(),
   AELVO_APPROVAL_TTL_SECONDS: z.coerce.number().int().min(10).max(3_600).default(120),
   AELVO_TOOL_TIMEOUT_MS: z.coerce.number().int().min(100).max(600_000).default(30_000),
   AELVO_MAX_TOOL_OUTPUT_BYTES: z.coerce.number().int().min(1_024).max(10_000_000).default(256_000),
@@ -40,6 +45,11 @@ export interface AelvoConfig {
   tools: { timeoutMs: number; maxOutputBytes: number; allowProcessExec: boolean; allowNetwork: boolean };
   security?: { autonomy: "restricted" | "balanced" | "high" };
   runtime: { maxRunSteps: number };
+  oauth?: {
+    googleClientId?: string;
+    microsoftClientId?: string;
+    microsoftTenantId?: string;
+  };
 }
 
 export interface LoadConfigOptions {
@@ -92,6 +102,9 @@ export function loadConfig(options: LoadConfigOptions = {}): AelvoConfig {
     "http://localhost:5173",
     "http://127.0.0.1:4173",
     "http://localhost:4173",
+    // Tauri v2 WebView origins (desktop shell serves the bundled frontend).
+    "http://tauri.localhost",
+    "https://tauri.localhost",
   ].filter((origin, index, all) => all.indexOf(origin) === index);
   const allowedOrigins = value.AELVO_ORIGINS === undefined
     ? defaultOrigins
@@ -116,6 +129,22 @@ export function loadConfig(options: LoadConfigOptions = {}): AelvoConfig {
     },
     security: { autonomy: value.AELVO_AUTONOMY },
     runtime: { maxRunSteps: value.AELVO_MAX_RUN_STEPS },
+    ...(value.AELVO_GOOGLE_OAUTH_CLIENT_ID === undefined &&
+    value.AELVO_MS_OAUTH_CLIENT_ID === undefined
+      ? {}
+      : {
+          oauth: {
+            ...(value.AELVO_GOOGLE_OAUTH_CLIENT_ID === undefined
+              ? {}
+              : { googleClientId: value.AELVO_GOOGLE_OAUTH_CLIENT_ID }),
+            ...(value.AELVO_MS_OAUTH_CLIENT_ID === undefined
+              ? {}
+              : { microsoftClientId: value.AELVO_MS_OAUTH_CLIENT_ID }),
+            ...(value.AELVO_MS_TENANT_ID === undefined
+              ? {}
+              : { microsoftTenantId: value.AELVO_MS_TENANT_ID }),
+          },
+        }),
   };
 }
 

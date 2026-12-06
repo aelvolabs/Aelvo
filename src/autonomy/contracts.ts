@@ -130,7 +130,9 @@ export type NotificationCategory =
   | "budget_exhausted"
   | "objective_blocked"
   | "event_triggered"
-  | "condition_changed";
+  | "condition_changed"
+  | "reminder"
+  | "briefing";
 
 export interface NotificationRecord {
   readonly id: string;

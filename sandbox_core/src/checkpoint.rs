@@ -87,8 +87,7 @@ impl Checkpoint {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create backup dir: {}", e))?;
         }
-        fs::write(&backup_path, content)
-            .map_err(|e| format!("Failed to write backup: {}", e))?;
+        fs::write(&backup_path, content).map_err(|e| format!("Failed to write backup: {}", e))?;
         Ok(backup_path)
     }
 
@@ -131,7 +130,7 @@ impl CheckpointManager {
             .map_err(|e| format!("Failed to resolve workspace: {}", e))?;
 
         let base = checkpoint_base
-            .map(|s| PathBuf::from(s))
+            .map(PathBuf::from)
             .unwrap_or_else(|| ws.join(".aelvo_checkpoints"));
 
         fs::create_dir_all(&base)
@@ -203,9 +202,9 @@ impl CheckpointManager {
 
     /// Record a file creation in the active checkpoint.
     pub fn record_creation(&mut self, relative_path: &str) -> Result<(), String> {
-        let idx = self.active_checkpoint.ok_or_else(|| {
-            "No active checkpoint to record mutation".to_string()
-        })?;
+        let idx = self
+            .active_checkpoint
+            .ok_or_else(|| "No active checkpoint to record mutation".to_string())?;
 
         let full_path = self.workspace_root.join(relative_path);
         let new_size = fs::metadata(&full_path).ok().map(|m| m.len()).unwrap_or(0);
@@ -228,9 +227,9 @@ impl CheckpointManager {
         relative_path: &str,
         original_content: &[u8],
     ) -> Result<(), String> {
-        let idx = self.active_checkpoint.ok_or_else(|| {
-            "No active checkpoint to record mutation".to_string()
-        })?;
+        let idx = self
+            .active_checkpoint
+            .ok_or_else(|| "No active checkpoint to record mutation".to_string())?;
 
         let cp = &self.checkpoints[idx];
         let backup_path = cp.save_original(relative_path, original_content)?;
@@ -256,9 +255,9 @@ impl CheckpointManager {
         relative_path: &str,
         original_content: &[u8],
     ) -> Result<(), String> {
-        let idx = self.active_checkpoint.ok_or_else(|| {
-            "No active checkpoint to record mutation".to_string()
-        })?;
+        let idx = self
+            .active_checkpoint
+            .ok_or_else(|| "No active checkpoint to record mutation".to_string())?;
 
         let cp = &self.checkpoints[idx];
         let backup_path = cp.save_original(relative_path, original_content)?;
@@ -280,18 +279,22 @@ impl CheckpointManager {
     /// Rollback the most recent checkpoint, restoring all files to their
     /// pre-checkpoint state.
     pub fn rollback_latest(&mut self) -> Result<RollbackResult, String> {
-        let idx = self.checkpoints.len().checked_sub(1).ok_or_else(|| {
-            "No checkpoints to rollback".to_string()
-        })?;
+        let idx = self
+            .checkpoints
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| "No checkpoints to rollback".to_string())?;
 
         self.rollback_checkpoint_by_index(idx)
     }
 
     /// Rollback a specific checkpoint by its ID.
     pub fn rollback_by_id(&mut self, id: &str) -> Result<RollbackResult, String> {
-        let idx = self.checkpoints.iter().position(|cp| cp.id == id).ok_or_else(|| {
-            format!("Checkpoint '{}' not found", id)
-        })?;
+        let idx = self
+            .checkpoints
+            .iter()
+            .position(|cp| cp.id == id)
+            .ok_or_else(|| format!("Checkpoint '{}' not found", id))?;
 
         self.rollback_checkpoint_by_index(idx)
     }
@@ -436,17 +439,20 @@ impl CheckpointManager {
 
     /// Export checkpoint summary for audit reporting.
     pub fn export_summary(&self) -> Vec<serde_json::Value> {
-        self.checkpoints.iter().map(|cp| {
-            serde_json::json!({
-                "id": cp.id,
-                "timestamp_secs": cp.timestamp_secs,
-                "label": cp.label,
-                "mutation_count": cp.mutations.len(),
-                "rolled_back": cp.rolled_back,
-                "rolled_back_at": cp.rolled_back_at,
-                "backup_size_kb": Self::dir_size(&cp.backup_dir) / 1024,
+        self.checkpoints
+            .iter()
+            .map(|cp| {
+                serde_json::json!({
+                    "id": cp.id,
+                    "timestamp_secs": cp.timestamp_secs,
+                    "label": cp.label,
+                    "mutation_count": cp.mutations.len(),
+                    "rolled_back": cp.rolled_back,
+                    "rolled_back_at": cp.rolled_back_at,
+                    "backup_size_kb": Self::dir_size(&cp.backup_dir) / 1024,
+                })
             })
-        }).collect()
+            .collect()
     }
 
     fn dir_size(path: &Path) -> u64 {
@@ -504,7 +510,12 @@ fn sanitize_path(path: &str) -> String {
             "" | "." => continue,
             // Strip drive-letter prefixes (e.g. "C:") so Windows absolute
             // paths cannot escape the backup dir via Path::join.
-            p if p.len() == 2 && p.as_bytes()[1] == b':' && p.as_bytes()[0].is_ascii_alphabetic() => continue,
+            p if p.len() == 2
+                && p.as_bytes()[1] == b':'
+                && p.as_bytes()[0].is_ascii_alphabetic() =>
+            {
+                continue
+            }
             p => parts.push(p.replace("..", "__")),
         }
     }
