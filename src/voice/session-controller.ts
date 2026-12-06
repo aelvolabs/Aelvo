@@ -158,6 +158,7 @@ export class VoiceSessionController {
   private generation = 0;
   private liveSession: LiveSessionHandle | undefined;
   private pumpAbort: AbortController | undefined;
+  private defaultModelOverride: string | undefined;
   private model: string | undefined;
   private inputDeviceName: string | undefined;
   private outputDeviceName: string | undefined;
@@ -255,6 +256,18 @@ export class VoiceSessionController {
     return st;
   }
 
+  setDefaultModel(model: string | undefined): void {
+    this.defaultModelOverride = model;
+    if (!this.liveSession) {
+      this.model = model;
+      this.emitSnapshot();
+    }
+  }
+
+  getDefaultModel(): string | undefined {
+    return this.defaultModelOverride ?? this.deps.defaultModel;
+  }
+
   setMuted(muted: boolean): void {
     this.deps.audio.setMuted(muted);
     this.emitSnapshot();
@@ -279,7 +292,13 @@ export class VoiceSessionController {
     this.manualSequence = 0;
     this.latency = { activationStartMs: 0 };
     this.activationMode = options.mode ?? "manual";
-    this.model = options.model ?? this.deps.defaultModel;
+    this.model = options.model ?? this.defaultModelOverride ?? this.deps.defaultModel;
+    if (!this.model) {
+      throw new AelvoError(
+        "PROVIDER_UNAVAILABLE",
+        "No native Live voice model is configured. Select a Live model in Voice or Settings → Intelligence.",
+      );
+    }
     this.inputDeviceName = options.inputDeviceName;
     this.outputDeviceName = options.outputDeviceName;
     this.inputTranscript = "";

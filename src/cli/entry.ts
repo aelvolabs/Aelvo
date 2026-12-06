@@ -420,6 +420,65 @@ async function commandServe(app: AelvoApplication, options: { desktop?: boolean 
       productivityTasks: () => app.productivityTasks(),
       createProductivityTask: async (input) => app.createProductivityTask(input),
       completeProductivityTask: async (taskId) => app.completeProductivityTask(taskId),
+      providersList: async () => ({
+        providers: await app.intelligence.listProviderSummaries(),
+        roles: app.intelligence.providerConfig.roles,
+        activeProviderId: app.intelligence.activeProviderId,
+      }),
+      providersConfigure: async (providerId, patch) => {
+        const providers = await app.intelligence.configureProvider(providerId, patch as never);
+        await app.refreshProviderGateway();
+        return {
+          providers,
+          roles: app.intelligence.providerConfig.roles,
+          activeProviderId: app.intelligence.activeProviderId,
+        };
+      },
+      providersCredentialSet: async (providerId, input) => {
+        await app.intelligence.setProviderCredential(providerId, input as never);
+        await app.refreshProviderGateway();
+        return {
+          providers: await app.intelligence.listProviderSummaries(),
+          roles: app.intelligence.providerConfig.roles,
+          activeProviderId: app.intelligence.activeProviderId,
+        };
+      },
+      providersCredentialDelete: async (providerId) => {
+        await app.intelligence.removeProviderCredential(providerId);
+        await app.refreshProviderGateway();
+        return {
+          providers: await app.intelligence.listProviderSummaries(),
+          roles: app.intelligence.providerConfig.roles,
+          activeProviderId: app.intelligence.activeProviderId,
+        };
+      },
+      providersTest: async (providerId) => {
+        const result = await app.intelligence.testProviderConnection(providerId);
+        return result as unknown as Record<string, unknown>;
+      },
+      modelsDiscover: async (providerId) => {
+        const models = await app.intelligence.discoverModels(providerId);
+        return { providerId, models };
+      },
+      rolesSet: async (role, providerId, modelId) => {
+        const roles = await app.intelligence.setRoleBinding(role as never, {
+          providerId,
+          ...(modelId ? { modelId } : {}),
+        });
+        await app.refreshProviderGateway();
+        return {
+          providers: await app.intelligence.listProviderSummaries(),
+          roles,
+          activeProviderId: app.intelligence.activeProviderId,
+        };
+      },
+      nativeEnsure: async () => {
+        await app.native.ensureStarted();
+        return {
+          state: app.native.getState(),
+          capabilities: app.native.capabilities(),
+        };
+      },
     },
     audit: app.audit,
     logger: app.logger,

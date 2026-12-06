@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { IntelligenceConfigPanel } from "../components/IntelligenceConfigPanel";
 import { useRuntime } from "../context/RuntimeContext";
 import { useSettings } from "../context/SettingsContext";
 import { useTheme } from "../context/ThemeContext";
@@ -15,9 +16,6 @@ export default function SettingsPage() {
   const [group, setGroup] = useState<Group>("general");
   const [wsUrl, setWsUrl] = useState(config.url);
 
-  const provider = runtimeState?.provider as
-    | { name?: string; model?: string; configured?: boolean; availableProviders?: Array<{ providerId: string; kind: string; enabled: boolean }> }
-    | undefined;
   const native = runtimeState?.native as { capabilities?: { nativeWorkerVerified?: boolean } } | undefined;
 
   return (
@@ -107,40 +105,7 @@ export default function SettingsPage() {
           </div>
         )}
 
-        {group === "intelligence" && (
-          <div
-            className="rounded-xl border p-5 space-y-3"
-            style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-subtle)" }}
-          >
-            <div className="text-sm font-medium">Active Provider</div>
-            <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
-              {provider?.configured
-                ? `${provider.name} · ${provider.model} (credentials stored securely in OS keychain/DPAPI)`
-                : "No cloud provider active. Local tasks, memory, and workspace tools work offline; set GEMINI_API_KEY via `aelvo credentials set gemini_api_key`."}
-            </p>
-            {provider?.availableProviders && provider.availableProviders.length > 0 && (
-              <div className="pt-2 space-y-1.5">
-                <div className="text-xs font-medium" style={{ color: "var(--text-muted)" }}>
-                  Configured SDK Providers
-                </div>
-                {provider.availableProviders.map((p) => (
-                  <div
-                    key={p.providerId}
-                    className="flex items-center justify-between text-xs px-3 py-2 rounded-lg border"
-                    style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-elevated)" }}
-                  >
-                    <span>
-                      {p.providerId} ({p.kind})
-                    </span>
-                    <span style={{ color: p.enabled ? "var(--success)" : "var(--text-muted)" }}>
-                      {p.enabled ? "Enabled" : "Disabled"}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
+        {group === "intelligence" && <IntelligenceConfigPanel />}
 
         {group === "voice" && (
           <div

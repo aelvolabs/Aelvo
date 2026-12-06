@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { arch, cpus, freemem, platform, totalmem, uptime } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Logger } from "../observability/logger.js";
 import type { EventBus } from "../runtime/events/bus.js";
 import type { PolicyService } from "../security/policies/policy.js";
@@ -39,10 +40,13 @@ export interface NativeWorkerTransport {
 
 export function resolveNativeWorkerBinary(packageRoot = process.cwd()): string | undefined {
   const exe = process.platform === "win32" ? "aelvo_native_worker.exe" : "aelvo_native_worker";
+  const moduleRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
   const candidates = [
     join(packageRoot, "native_worker", "target", "release", exe),
     join(packageRoot, "native_worker", "target", "debug", exe),
     join(packageRoot, "bin", exe),
+    join(moduleRoot, "native_worker", "target", "release", exe),
+    join(moduleRoot, "bin", exe),
   ];
   return candidates.find((p) => existsSync(p));
 }
@@ -175,9 +179,20 @@ export class NativeWorkerBridge {
     return this.generation;
   }
 
+  private startPromise: Promise<void> | undefined;
+
+  async ensureStarted(): Promise<void> {
+    if (this.state === "ready") return;
+    if (this.startPromise) return this.startPromise;
+    return this.start();
+  }
+
   async start(): Promise<void> {
-    if (this.state === "ready" || this.state === "starting" || this.state === "handshaking") {
+    if (this.state === "ready") {
       return;
+    }
+    if (this.startPromise) {
+      return this.startPromise;
     }
     if (this.deps.policy?.isEmergencyStopActive()) {
       throw new AelvoError("EMERGENCY_STOP", "Emergency stop is active; native worker startup blocked");
@@ -192,28 +207,35 @@ export class NativeWorkerBridge {
     this.generation += 1;
     const myGen = this.generation;
 
-    try {
-      const transport = await this.deps.createTransport();
-      this.transport = transport;
-      transport.onMessage((line) => this.handleIncomingLine(line, myGen));
-      transport.onBinary?.((frame) => {
-        if (myGen !== this.generation) return;
-        for (const l of this.binaryListeners) l(frame);
-      });
-      transport.onExit((code) => this.handleWorkerExit(code, myGen));
+    const runStart = async (): Promise<void> => {
+      try {
+        const transport = await this.deps.createTransport!();
+        this.transport = transport;
+        transport.onMessage((line) => this.handleIncomingLine(line, myGen));
+        transport.onBinary?.((frame) => {
+          if (myGen !== this.generation) return;
+          for (const l of this.binaryListeners) l(frame);
+        });
+        transport.onExit((code) => this.handleWorkerExit(code, myGen));
 
-      this.state = "handshaking";
-      const res = await this.request("worker.handshake", {}, { deadlineMs: 3_000 });
-      if (!res.ok) {
-        throw new Error(res.error?.message ?? "Native worker handshake rejected");
+        this.state = "handshaking";
+        const res = await this.request("worker.handshake", {}, { deadlineMs: 3_000 });
+        if (!res.ok) {
+          throw new Error(res.error?.message ?? "Native worker handshake rejected");
+        }
+        this.state = "ready";
+        this.restartCount = 0;
+      } catch (err) {
+        this.state = "failed";
+        await this.cleanupTransport();
+        throw err;
+      } finally {
+        this.startPromise = undefined;
       }
-      this.state = "ready";
-      this.restartCount = 0;
-    } catch (err) {
-      this.state = "failed";
-      await this.cleanupTransport();
-      throw err;
-    }
+    };
+
+    this.startPromise = runStart();
+    return this.startPromise;
   }
 
   async request(

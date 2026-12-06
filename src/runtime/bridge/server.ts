@@ -56,6 +56,14 @@ export interface BridgeRuntime {
     reminderAt?: string;
   }): Promise<unknown>;
   completeProductivityTask?(taskId: string): Promise<unknown>;
+  providersList?(): Promise<Record<string, unknown>>;
+  providersConfigure?(providerId: string, patch: Record<string, unknown>): Promise<Record<string, unknown>>;
+  providersCredentialSet?(providerId: string, input: Record<string, unknown>): Promise<Record<string, unknown>>;
+  providersCredentialDelete?(providerId: string): Promise<Record<string, unknown>>;
+  providersTest?(providerId: string): Promise<Record<string, unknown>>;
+  modelsDiscover?(providerId: string): Promise<Record<string, unknown>>;
+  rolesSet?(role: string, providerId: string, modelId?: string): Promise<Record<string, unknown>>;
+  nativeEnsure?(): Promise<Record<string, unknown>>;
 }
 
 export interface BridgeOptions {
@@ -514,6 +522,89 @@ export async function startBridge(options: BridgeOptions): Promise<BridgeHandle>
               }
               await options.runtime.completeProductivityTask(command.data.taskId);
               send(ws, { type: "productivity.tasks", ...(options.runtime.productivityTasks?.() ?? { tasks: [], reminders: [] }) });
+              break;
+            }
+            case "providers.list": {
+              if (!requireScope(state, "read", "bridge.providers.list") || !options.runtime.providersList) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Provider list unavailable"));
+                return;
+              }
+              const payload = await options.runtime.providersList();
+              send(ws, { type: "providers.state", ...payload } as ServerResponse);
+              break;
+            }
+            case "providers.configure": {
+              if (!requireScope(state, "admin", "bridge.providers.configure") || !options.runtime.providersConfigure) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Client lacks admin permission to configure providers"));
+                return;
+              }
+              const { type: _t, providerId, ...patch } = command.data;
+              const payload = await options.runtime.providersConfigure(providerId, patch);
+              send(ws, { type: "providers.state", ...payload } as ServerResponse);
+              send(ws, { type: "state", runtime: options.runtime.state() });
+              break;
+            }
+            case "providers.credential.set": {
+              if (!requireScope(state, "admin", "bridge.providers.credential.set") || !options.runtime.providersCredentialSet) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Client lacks admin permission to store credentials"));
+                return;
+              }
+              const { type: _t, providerId, ...credInput } = command.data;
+              const payload = await options.runtime.providersCredentialSet(providerId, credInput);
+              send(ws, { type: "providers.state", ...payload } as ServerResponse);
+              send(ws, { type: "state", runtime: options.runtime.state() });
+              break;
+            }
+            case "providers.credential.delete": {
+              if (!requireScope(state, "admin", "bridge.providers.credential.delete") || !options.runtime.providersCredentialDelete) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Client lacks admin permission to remove credentials"));
+                return;
+              }
+              const payload = await options.runtime.providersCredentialDelete(command.data.providerId);
+              send(ws, { type: "providers.state", ...payload } as ServerResponse);
+              send(ws, { type: "state", runtime: options.runtime.state() });
+              break;
+            }
+            case "providers.test": {
+              if (!requireScope(state, "execute", "bridge.providers.test") || !options.runtime.providersTest) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Client lacks execute permission to test providers"));
+                return;
+              }
+              const payload = await options.runtime.providersTest(command.data.providerId);
+              send(ws, { type: "providers.test", ...payload } as ServerResponse);
+              break;
+            }
+            case "models.discover": {
+              if (!requireScope(state, "read", "bridge.models.discover") || !options.runtime.modelsDiscover) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Model discovery unavailable"));
+                return;
+              }
+              const payload = await options.runtime.modelsDiscover(command.data.providerId);
+              send(ws, { type: "models.discovered", ...payload } as ServerResponse);
+              break;
+            }
+            case "roles.set": {
+              if (!requireScope(state, "admin", "bridge.roles.set") || !options.runtime.rolesSet) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Client lacks admin permission to assign roles"));
+                return;
+              }
+              const payload = await options.runtime.rolesSet(
+                command.data.role,
+                command.data.providerId,
+                command.data.modelId,
+              );
+              send(ws, { type: "providers.state", ...payload } as ServerResponse);
+              send(ws, { type: "state", runtime: options.runtime.state() });
+              break;
+            }
+            case "native.ensure": {
+              if (!requireScope(state, "execute", "bridge.native.ensure") || !options.runtime.nativeEnsure) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Native worker unavailable"));
+                return;
+              }
+              const payload = await options.runtime.nativeEnsure();
+              send(ws, { type: "native.state", ...payload } as ServerResponse);
+              send(ws, { type: "state", runtime: options.runtime.state() });
               break;
             }
           }

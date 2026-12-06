@@ -138,6 +138,22 @@ export function toUiEvent(message: unknown): UIEvent | null {
     return uiEvent("voice_devices", "Audio devices", devices ?? envelope);
   }
 
+  if (envelope.type === "providers.state") {
+    return uiEvent("providers_state", "Provider configuration", envelope);
+  }
+
+  if (envelope.type === "providers.test") {
+    return uiEvent("providers_test", text(envelope.detail) || "Provider test", envelope);
+  }
+
+  if (envelope.type === "models.discovered") {
+    return uiEvent("models_discovered", `Discovered models for ${text(envelope.providerId)}`, envelope);
+  }
+
+  if (envelope.type === "native.state") {
+    return uiEvent("native_state", `Native worker: ${text(envelope.state)}`, envelope);
+  }
+
   if (envelope.type === "error") {
     const error = record(envelope.error);
     return uiEvent("agent_error", text(error?.message) || "Bridge error", envelope);

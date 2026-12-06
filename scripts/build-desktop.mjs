@@ -130,6 +130,21 @@ function stageRuntime() {
   mkdirSync(dirname(nodeTarget), { recursive: true });
   cpSync(process.execPath, nodeTarget);
 
+  // Copy compiled native Rust binaries (native_worker and sandbox_core) so the packaged
+  // desktop app has real OS/audio/sandbox support without requiring a Rust toolchain.
+  const binDir = join(stage, "bin");
+  mkdirSync(binDir, { recursive: true });
+  const ext = process.platform === "win32" ? ".exe" : "";
+  const nativeBins = [
+    join(root, "native_worker", "target", "release", `aelvo_native_worker${ext}`),
+    join(root, "sandbox_core", "target", "release", `sandbox_core${ext}`),
+  ];
+  for (const binPath of nativeBins) {
+    if (existsSync(binPath)) {
+      cpSync(binPath, join(binDir, binPath.split(/[\\/]/).pop()));
+    }
+  }
+
   const manifest = {
     assembledAt: new Date().toISOString(),
     aelvoVersion: rootPackage.version,

@@ -31,11 +31,19 @@ const NAV_ITEMS = [
 export function Layout({ children }: { children: ReactNode }) {
   const location = useLocation();
   const navigate = useNavigate();
-  const { status, pendingApprovals, emergencyStopActive, emergencyStop, resumeEmergencyStop, newConversation } =
-    useRuntime();
+  const {
+    status,
+    readiness,
+    pendingApprovals,
+    emergencyStopActive,
+    emergencyStop,
+    resumeEmergencyStop,
+    newConversation,
+  } = useRuntime();
   const { theme, toggleTheme } = useTheme();
   const [collapsed, setCollapsed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [statusOpen, setStatusOpen] = useState(false);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -48,10 +56,23 @@ export function Layout({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  const intelReady = readiness?.standardIntelligence.ready ?? false;
   const statusColor =
-    status === "connected" ? "var(--success)" : status === "connecting" ? "var(--warning)" : "var(--danger)";
+    status !== "connected"
+      ? status === "connecting"
+        ? "var(--warning)"
+        : "var(--danger)"
+      : intelReady
+        ? "var(--success)"
+        : "var(--warning)";
   const statusLabel =
-    status === "connected" ? "Ready" : status === "connecting" ? "Connecting" : "Offline";
+    status !== "connected"
+      ? status === "connecting"
+        ? "Connecting"
+        : "Offline"
+      : intelReady
+        ? "Ready"
+        : "Setup needed";
 
   return (
     <div className="flex h-screen overflow-hidden" style={{ backgroundColor: "var(--bg-canvas)", color: "var(--text-primary)" }}>
@@ -134,11 +155,49 @@ export function Layout({ children }: { children: ReactNode }) {
         </nav>
 
         {/* Footer Status */}
-        <div className="p-2.5 border-t space-y-1.5" style={{ borderColor: "var(--border-subtle)" }}>
-          <div className={`flex items-center gap-2 text-xs ${collapsed ? "justify-center" : "px-1.5"}`}>
+        <div className="relative p-2.5 border-t space-y-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+          <button
+            type="button"
+            onClick={() => setStatusOpen((v) => !v)}
+            className={`w-full flex items-center gap-2 text-xs rounded-md py-1 hover:bg-[var(--bg-hover)] ${
+              collapsed ? "justify-center" : "px-1.5 text-left"
+            }`}
+            title="Inspect capability readiness"
+          >
             <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: statusColor }} />
             {!collapsed && <span style={{ color: "var(--text-secondary)" }}>{statusLabel}</span>}
-          </div>
+          </button>
+          {statusOpen && !collapsed && (
+            <div
+              className="rounded-lg border p-2.5 text-[11px] space-y-1"
+              style={{ backgroundColor: "var(--bg-elevated)", borderColor: "var(--border-subtle)" }}
+            >
+              <div className="flex justify-between">
+                <span style={{ color: "var(--text-muted)" }}>Runtime</span>
+                <span style={{ color: status === "connected" ? "var(--success)" : "var(--danger)" }}>
+                  {status}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span style={{ color: "var(--text-muted)" }}>Intelligence</span>
+                <span style={{ color: intelReady ? "var(--success)" : "var(--warning)" }}>
+                  {intelReady ? "Ready" : "Not configured"}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span style={{ color: "var(--text-muted)" }}>Native worker</span>
+                <span style={{ color: readiness?.nativeWorker.ready ? "var(--success)" : "var(--text-secondary)" }}>
+                  {readiness?.nativeWorker.state ?? "unknown"}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span style={{ color: "var(--text-muted)" }}>Voice</span>
+                <span style={{ color: readiness?.voice.ready ? "var(--success)" : "var(--warning)" }}>
+                  {readiness?.voice.status?.replace(/_/g, " ") ?? "unconfigured"}
+                </span>
+              </div>
+            </div>
+          )}
         </div>
       </aside>
 

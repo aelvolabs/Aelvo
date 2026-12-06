@@ -60,9 +60,7 @@ export class NativeAudioController {
   }
 
   async listDevices() {
-    if (this.bridge.getState() !== "ready") {
-      await this.bridge.start();
-    }
+    await this.bridge.ensureStarted();
     return this.bridge.request("audio.devices");
   }
 
@@ -75,9 +73,7 @@ export class NativeAudioController {
       readonly onWorkerExit?: (code: number | null) => void;
     } = {},
   ): Promise<{ sampleRate?: number; channels?: number }> {
-    if (this.bridge.getState() !== "ready") {
-      await this.bridge.start();
-    }
+    await this.bridge.ensureStarted();
     this.unsubBinary?.();
     this.unsubEvents?.();
     this.unsubExit?.();
@@ -143,9 +139,7 @@ export class NativeAudioController {
     sampleRate?: number;
     channels?: number;
   }> {
-    if (this.bridge.getState() !== "ready") {
-      await this.bridge.start();
-    }
+    await this.bridge.ensureStarted();
     const resp = await this.bridge.request("audio.playback_start", {
       ...(options.deviceName ? { deviceName: options.deviceName } : {}),
     });

@@ -1,3 +1,5 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { AelvoConfig } from "../../config/index.js";
 
 export type ModelRole =
@@ -46,21 +48,77 @@ export interface IntelligenceRoutingConfig {
 
 export interface IntelligenceProviderCatalogConfig {
   readonly engine: ProviderEngineMode;
-  readonly activeProviderId: string;
-  readonly providers: Readonly<Record<string, ProviderEndpointConfig>>;
-  readonly roles: Readonly<Record<ModelRole, ModelRoleBinding>>;
+  activeProviderId: string;
+  readonly providers: Record<string, ProviderEndpointConfig>;
+  readonly roles: Record<ModelRole, ModelRoleBinding>;
   readonly routing: IntelligenceRoutingConfig;
+}
+
+export interface PersistedProviderPatch {
+  readonly enabled?: boolean;
+  readonly baseUrl?: string;
+  readonly allowInsecureLocalHttp?: boolean;
+  readonly region?: string;
+  readonly projectId?: string;
+  readonly resourceName?: string;
+  readonly deployment?: string;
+}
+
+export interface PersistedIntelligenceConfig {
+  readonly activeProviderId?: string;
+  readonly providers?: Record<string, PersistedProviderPatch>;
+  readonly roles?: Partial<Record<ModelRole, ModelRoleBinding>>;
+  readonly routing?: Partial<IntelligenceRoutingConfig>;
+}
+
+const INTELLIGENCE_CONFIG_FILE = "intelligence-config.json";
+
+export function loadPersistedIntelligenceConfig(dataDir: string): PersistedIntelligenceConfig {
+  try {
+    const filePath = join(dataDir, INTELLIGENCE_CONFIG_FILE);
+    if (!existsSync(filePath)) return {};
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+    return parsed as PersistedIntelligenceConfig;
+  } catch {
+    return {};
+  }
+}
+
+export function savePersistedIntelligenceConfig(dataDir: string, cfg: IntelligenceProviderCatalogConfig): void {
+  const filePath = join(dataDir, INTELLIGENCE_CONFIG_FILE);
+  mkdirSync(dirname(filePath), { recursive: true });
+  const providers: Record<string, PersistedProviderPatch> = {};
+  for (const [id, p] of Object.entries(cfg.providers)) {
+    providers[id] = {
+      enabled: p.enabled,
+      ...(p.baseUrl !== undefined ? { baseUrl: p.baseUrl } : {}),
+      ...(p.allowInsecureLocalHttp !== undefined ? { allowInsecureLocalHttp: p.allowInsecureLocalHttp } : {}),
+      ...(p.region !== undefined ? { region: p.region } : {}),
+      ...(p.projectId !== undefined ? { projectId: p.projectId } : {}),
+      ...(p.resourceName !== undefined ? { resourceName: p.resourceName } : {}),
+      ...(p.deployment !== undefined ? { deployment: p.deployment } : {}),
+    };
+  }
+  const payload: PersistedIntelligenceConfig = {
+    activeProviderId: cfg.activeProviderId,
+    providers,
+    roles: { ...cfg.roles },
+    routing: { ...cfg.routing },
+  };
+  writeFileSync(filePath, JSON.stringify(payload, null, 2), { encoding: "utf8", mode: 0o600 });
 }
 
 export function buildProviderConfig(
   config: AelvoConfig,
   env: NodeJS.ProcessEnv = process.env,
+  persisted: PersistedIntelligenceConfig = {},
 ): IntelligenceProviderCatalogConfig {
   const engine: ProviderEngineMode =
     env["AELVO_PROVIDER_ENGINE"] === "legacy_google" ? "legacy_google" : "sdk";
-  const activeProviderId = env["AELVO_PROVIDER"]?.trim() || "google";
-  const primaryModel = config.model;
-  const voiceModel = config.liveModel;
+  const activeProviderId = persisted.activeProviderId?.trim() || env["AELVO_PROVIDER"]?.trim() || "google";
+  const primaryModel = persisted.roles?.primary?.modelId ?? config.model;
+  const voiceModel = persisted.roles?.voice?.modelId ?? config.liveModel;
 
   const providers: Record<string, ProviderEndpointConfig> = {
     google: {
@@ -159,6 +217,23 @@ export function buildProviderConfig(
     },
   };
 
+  if (persisted.providers) {
+    for (const [id, patch] of Object.entries(persisted.providers)) {
+      const existing = providers[id];
+      if (!existing || !patch) continue;
+      providers[id] = {
+        ...existing,
+        ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+        ...(patch.baseUrl !== undefined ? { baseUrl: patch.baseUrl } : {}),
+        ...(patch.allowInsecureLocalHttp !== undefined ? { allowInsecureLocalHttp: patch.allowInsecureLocalHttp } : {}),
+        ...(patch.region !== undefined ? { region: patch.region } : {}),
+        ...(patch.projectId !== undefined ? { projectId: patch.projectId } : {}),
+        ...(patch.resourceName !== undefined ? { resourceName: patch.resourceName } : {}),
+        ...(patch.deployment !== undefined ? { deployment: patch.deployment } : {}),
+      };
+    }
+  }
+
   const roles: Record<ModelRole, ModelRoleBinding> = {
     primary: { role: "primary", providerId: activeProviderId, ...(primaryModel ? { modelId: primaryModel } : {}) },
     voice: { role: "voice", providerId: activeProviderId, ...(voiceModel ? { modelId: voiceModel } : {}) },
@@ -177,6 +252,19 @@ export function buildProviderConfig(
     },
     structured: { role: "structured", providerId: activeProviderId, ...(primaryModel ? { modelId: primaryModel } : {}) },
   };
+
+  if (persisted.roles) {
+    for (const roleKey of Object.keys(roles) as ModelRole[]) {
+      const saved = persisted.roles[roleKey];
+      if (saved && typeof saved.providerId === "string" && saved.providerId.trim()) {
+        roles[roleKey] = {
+          role: roleKey,
+          providerId: saved.providerId.trim(),
+          ...(saved.modelId ? { modelId: saved.modelId } : {}),
+        };
+      }
+    }
+  }
 
   const routing: IntelligenceRoutingConfig = {
     enabled: env["AELVO_ROUTING_ENABLED"] === "1",

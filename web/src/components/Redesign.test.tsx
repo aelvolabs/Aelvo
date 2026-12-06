@@ -67,11 +67,21 @@ describe("AELVO Redesigned UI", () => {
     expect(screen.getByRole("link", { name: "Settings" })).toBeTruthy();
   });
 
-  it("navigates to Voice mode and displays honest wake-word disabled status", async () => {
+  it("navigates to Voice mode and displays honest wake-word disabled status and Live model input", async () => {
     renderApp("/voice", true);
     expect(await screen.findByText("Voice Conversation")).toBeTruthy();
     expect(screen.getByText(/Wake-word \('Hey AELVO'\) disabled/i)).toBeTruthy();
     expect(screen.getByRole("button", { name: /Start voice/i })).toBeTruthy();
+    expect(screen.getByLabelText("Native Live model")).toBeTruthy();
+  });
+
+  it("navigates to Settings -> Intelligence and renders Model Roles and Providers controls", async () => {
+    renderApp("/settings", true);
+    expect(await screen.findByText("Appearance")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Intelligence" }));
+    expect(await screen.findByText("Model Roles")).toBeTruthy();
+    expect(screen.getByText("Primary assistant")).toBeTruthy();
+    expect(screen.getByText("Native Live voice")).toBeTruthy();
   });
 
   it("navigates to Settings and toggles dark/light theme", async () => {

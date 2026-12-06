@@ -335,6 +335,46 @@ export const ServerCommandSchema = z.discriminatedUnion("type", [
     reminderAt: z.string().max(40).optional(),
   }),
   z.object({ type: z.literal("productivity.task.complete"), taskId: z.string().min(1).max(200) }),
+  z.object({ type: z.literal("providers.list") }),
+  z.object({
+    type: z.literal("providers.configure"),
+    providerId: z.string().min(1).max(60),
+    enabled: z.boolean().optional(),
+    baseUrl: z.string().max(500).optional(),
+    allowInsecureLocalHttp: z.boolean().optional(),
+    region: z.string().max(100).optional(),
+    projectId: z.string().max(200).optional(),
+    resourceName: z.string().max(200).optional(),
+    deployment: z.string().max(200).optional(),
+  }),
+  z.object({
+    type: z.literal("providers.credential.set"),
+    providerId: z.string().min(1).max(60),
+    apiKey: z.string().max(2000).optional(),
+    accessKeyId: z.string().max(500).optional(),
+    secretAccessKey: z.string().max(2000).optional(),
+    sessionToken: z.string().max(4000).optional(),
+    oauthToken: z.string().max(4000).optional(),
+  }),
+  z.object({
+    type: z.literal("providers.credential.delete"),
+    providerId: z.string().min(1).max(60),
+  }),
+  z.object({
+    type: z.literal("providers.test"),
+    providerId: z.string().min(1).max(60),
+  }),
+  z.object({
+    type: z.literal("models.discover"),
+    providerId: z.string().min(1).max(60),
+  }),
+  z.object({
+    type: z.literal("roles.set"),
+    role: z.enum(["primary", "voice", "planning", "reasoning", "fast", "embedding", "local", "structured"]),
+    providerId: z.string().min(1).max(60),
+    modelId: z.string().max(200).optional(),
+  }),
+  z.object({ type: z.literal("native.ensure") }),
 ]);
 export type ServerCommand = z.infer<typeof ServerCommandSchema>;
 
@@ -348,6 +388,10 @@ export type ServerResponse =
   | { type: "voice.state"; voice: Record<string, unknown> }
   | { type: "voice.devices"; devices: Record<string, unknown> }
   | { type: "productivity.tasks"; tasks: unknown[]; reminders: unknown[] }
+  | { type: "providers.state"; providers: unknown[]; roles: Record<string, unknown>; activeProviderId: string }
+  | { type: "providers.test"; providerId: string; status: string; detail: string; models: unknown[] }
+  | { type: "models.discovered"; providerId: string; models: unknown[] }
+  | { type: "native.state"; state: string; capabilities: Record<string, unknown> }
   | { type: "error"; error: { code: string; message: string } }
   | { type: "event"; event: RuntimeEvent };
 

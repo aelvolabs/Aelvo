@@ -404,12 +404,13 @@ export class AelvoApplication {
       native: this.native,
       browser: this.browser,
     });
+    const initialLiveModel = this.intelligence.providerConfig.roles.voice.modelId ?? this.config.liveModel;
     this.voice = new VoiceSessionController({
       live: this.live,
       audio: this.audio,
       policy: this.policy,
       events: this.events,
-      ...(this.config.liveModel ? { defaultModel: this.config.liveModel } : {}),
+      ...(initialLiveModel ? { defaultModel: initialLiveModel } : {}),
     });
     this.os.bindVoiceHotkeys(this.voice, () => this.activateEmergencyStop("user", "hotkey"));
     for (const tool of createOsTools({
@@ -525,6 +526,7 @@ export class AelvoApplication {
       this._gateway = gateway;
       this.coordinator.setGateway(this._gateway);
       this.agent.setGateway(this._gateway);
+      this.voice.setDefaultModel(this.intelligence.providerConfig.roles.voice.modelId);
       return;
     }
 
@@ -807,8 +809,40 @@ export class AelvoApplication {
 
   state(): Record<string, unknown> {
     const provider = this.gateway;
+    const primaryRole = this.intelligence.providerConfig.roles.primary;
+    const voiceRole = this.intelligence.providerConfig.roles.voice;
+    const nativeState = this.native.getState();
+    const nativeCaps = this.native.capabilities();
+    const intelReady = provider.name !== "unconfigured";
+    const nativeReady = nativeState === "ready";
+    const voiceReady = Boolean(voiceRole.modelId) && nativeCaps.nativeWorkerVerified;
+
     return {
       workspaceRoot: this.config.workspaceRoot,
+      readiness: {
+        runtimeConnected: true,
+        standardIntelligence: {
+          ready: intelReady,
+          status: intelReady ? "ready" : "provider_not_configured",
+          providerId: primaryRole.providerId,
+          modelId: primaryRole.modelId ?? null,
+        },
+        nativeWorker: {
+          ready: nativeReady,
+          state: nativeState,
+          binaryAvailable: nativeCaps.nativeWorkerVerified,
+        },
+        voice: {
+          ready: voiceReady,
+          status: !voiceRole.modelId
+            ? "live_model_required"
+            : !nativeCaps.nativeWorkerVerified
+              ? "native_worker_unavailable"
+              : "ready",
+          providerId: voiceRole.providerId,
+          liveModelId: voiceRole.modelId ?? null,
+        },
+      },
       provider: {
         name: provider.name,
         model: provider.model,

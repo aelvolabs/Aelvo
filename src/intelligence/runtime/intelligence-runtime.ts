@@ -24,14 +24,20 @@ import { createModelRouter, type ModelRouter, type RoutingTaskRequirements, type
 import type { AelvoConfig } from "../../config/index.js";
 import type { Logger } from "../../observability/logger.js";
 import type { RuntimeMetrics } from "../../observability/metrics.js";
+import { GOOGLE_API_KEY_CREDENTIAL } from "../../security/credentials/provider.js";
 import type { CredentialService } from "../../security/credentials/service.js";
+import { AelvoError } from "../../shared/errors/index.js";
 import type { ProviderGateway } from "../providers/types.js";
 import { UnconfiguredGateway } from "../providers/unconfigured.js";
 import { ApplicationCredentialBridge, type ProviderCredentialStatus } from "./credential-bridge.js";
 import {
   buildProviderConfig,
+  loadPersistedIntelligenceConfig,
+  savePersistedIntelligenceConfig,
   type IntelligenceProviderCatalogConfig,
   type ModelRole,
+  type ModelRoleBinding,
+  type PersistedProviderPatch,
   type ProviderEndpointConfig,
 } from "./provider-config.js";
 import { SdkProviderGateway } from "./sdk-gateway.js";
@@ -77,7 +83,8 @@ export class IntelligenceRuntime {
       options.config,
       options.env,
     );
-    this.providerConfig = buildProviderConfig(options.config, options.env);
+    const persisted = loadPersistedIntelligenceConfig(options.config.dataDir);
+    this.providerConfig = buildProviderConfig(options.config, options.env, persisted);
     this.catalog = new ModelCatalog();
     this.health = new ProviderHealthTracker();
     this.ledger = new UsageLedger();
@@ -186,6 +193,190 @@ export class IntelligenceRuntime {
       request,
       ...(contextWindowTokens === undefined ? {} : { contextWindowTokens }),
     });
+  }
+
+  async configureProvider(providerId: string, patch: PersistedProviderPatch): Promise<ProviderSummary[]> {
+    const existing = this.providerConfig.providers[providerId];
+    if (!existing) {
+      throw new AelvoError("TOOL_NOT_FOUND", `Unknown provider '${providerId}'`);
+    }
+    this.providerConfig.providers[providerId] = {
+      ...existing,
+      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+      ...(patch.baseUrl ? { baseUrl: patch.baseUrl } : {}),
+      ...(patch.allowInsecureLocalHttp !== undefined
+        ? { allowInsecureLocalHttp: patch.allowInsecureLocalHttp }
+        : {}),
+      ...(patch.region ? { region: patch.region } : {}),
+      ...(patch.projectId ? { projectId: patch.projectId } : {}),
+      ...(patch.resourceName ? { resourceName: patch.resourceName } : {}),
+      ...(patch.deployment ? { deployment: patch.deployment } : {}),
+    };
+    savePersistedIntelligenceConfig(this.options.config.dataDir, this.providerConfig);
+    await this.invalidateClients();
+    return this.listProviderSummaries();
+  }
+
+  async setRoleBinding(role: ModelRole, binding: Omit<ModelRoleBinding, "role">): Promise<Readonly<Record<ModelRole, ModelRoleBinding>>> {
+    if (!this.providerConfig.providers[binding.providerId]) {
+      throw new AelvoError("TOOL_NOT_FOUND", `Unknown provider '${binding.providerId}'`);
+    }
+    this.providerConfig.roles[role] = {
+      role,
+      providerId: binding.providerId,
+      ...(binding.modelId?.trim() ? { modelId: binding.modelId.trim() } : {}),
+    };
+    if (role === "primary") {
+      this.providerConfig.activeProviderId = binding.providerId;
+    }
+    savePersistedIntelligenceConfig(this.options.config.dataDir, this.providerConfig);
+    await this.invalidateClients();
+    return this.providerConfig.roles;
+  }
+
+  async setProviderCredential(
+    providerId: string,
+    input: {
+      readonly apiKey?: string;
+      readonly accessKeyId?: string;
+      readonly secretAccessKey?: string;
+      readonly sessionToken?: string;
+      readonly oauthToken?: string;
+    },
+  ): Promise<ProviderCredentialStatus> {
+    if (!this.providerConfig.providers[providerId]) {
+      throw new AelvoError("TOOL_NOT_FOUND", `Unknown provider '${providerId}'`);
+    }
+    if (providerId === "google") {
+      const key = input.apiKey?.trim();
+      if (!key) throw new AelvoError("CREDENTIAL_INVALID", "API key is required");
+      await this.options.credentials.set(GOOGLE_API_KEY_CREDENTIAL, key, {
+        credentialType: "api_key",
+        label: "Google Gemini API Key",
+      });
+    } else if (providerId === "bedrock") {
+      const ak = input.accessKeyId?.trim();
+      const sk = input.secretAccessKey?.trim();
+      if (!ak || !sk) {
+        throw new AelvoError("CREDENTIAL_INVALID", "AWS access key ID and secret access key are required");
+      }
+      await this.options.credentials.set("bedrock.access-key-id", ak, {
+        credentialType: "api_key",
+        label: "AWS Bedrock Access Key ID",
+      });
+      await this.options.credentials.set("bedrock.secret-access-key", sk, {
+        credentialType: "api_key",
+        label: "AWS Bedrock Secret Access Key",
+      });
+      if (input.sessionToken?.trim()) {
+        await this.options.credentials.set("bedrock.session-token", input.sessionToken.trim(), {
+          credentialType: "oauth_token",
+          label: "AWS Bedrock Session Token",
+        });
+      }
+    } else if (providerId === "vertex") {
+      const tok = (input.oauthToken ?? input.apiKey)?.trim();
+      if (!tok) throw new AelvoError("CREDENTIAL_INVALID", "Vertex OAuth access token is required");
+      await this.options.credentials.set("vertex.oauth-token", tok, {
+        credentialType: "oauth_token",
+        label: "Google Vertex AI OAuth Token",
+      });
+    } else {
+      const key = (input.apiKey ?? input.oauthToken)?.trim();
+      if (!key) throw new AelvoError("CREDENTIAL_INVALID", "API key is required");
+      const storeKey =
+        providerId === "openai"
+          ? "openai.api-key"
+          : providerId === "anthropic"
+            ? "anthropic.api-key"
+            : providerId === "cohere"
+              ? "cohere.api-key"
+              : providerId === "azure"
+                ? "azure.api-key"
+                : `${providerId}.api-key`;
+      await this.options.credentials.set(storeKey, key, {
+        credentialType: "api_key",
+        label: `${providerId} API Key`,
+      });
+    }
+    await this.invalidateClients();
+    return this.credentialBridge.inspectStatus(providerId);
+  }
+
+  async removeProviderCredential(providerId: string): Promise<ProviderCredentialStatus> {
+    if (providerId === "google") {
+      await this.options.credentials.delete(GOOGLE_API_KEY_CREDENTIAL);
+    } else if (providerId === "bedrock") {
+      await this.options.credentials.delete("bedrock.access-key-id");
+      await this.options.credentials.delete("bedrock.secret-access-key");
+      await this.options.credentials.delete("bedrock.session-token");
+    } else if (providerId === "vertex") {
+      await this.options.credentials.delete("vertex.oauth-token");
+    } else {
+      const storeKey =
+        providerId === "openai"
+          ? "openai.api-key"
+          : providerId === "anthropic"
+            ? "anthropic.api-key"
+            : providerId === "cohere"
+              ? "cohere.api-key"
+              : providerId === "azure"
+                ? "azure.api-key"
+                : `${providerId}.api-key`;
+      await this.options.credentials.delete(storeKey);
+    }
+    await this.invalidateClients();
+    return this.credentialBridge.inspectStatus(providerId);
+  }
+
+  async testProviderConnection(providerId: string): Promise<{
+    readonly providerId: string;
+    readonly status:
+      | "connected"
+      | "credential_invalid"
+      | "quota_exhausted"
+      | "endpoint_unavailable"
+      | "unconfigured"
+      | "unsupported";
+    readonly detail: string;
+    readonly models: readonly ModelMetadata[];
+  }> {
+    const cfg = this.providerConfig.providers[providerId];
+    if (!cfg) {
+      return { providerId, status: "unsupported", detail: `Unknown provider '${providerId}'`, models: [] };
+    }
+    if (!cfg.enabled) {
+      return { providerId, status: "unconfigured", detail: "Provider is disabled; enable it first.", models: [] };
+    }
+    if (cfg.kind === "local" && !cfg.baseUrl) {
+      return { providerId, status: "unconfigured", detail: "Local endpoint URL is required.", models: [] };
+    }
+    const cred = await this.credentialBridge.inspectStatus(providerId);
+    if (!cred.configured && cfg.kind === "cloud") {
+      return { providerId, status: "unconfigured", detail: "No credential configured.", models: [] };
+    }
+    try {
+      const models = await this.discoverModels(providerId);
+      return {
+        providerId,
+        status: "connected",
+        detail: `Connected; discovered ${models.length} model(s).`,
+        models,
+      };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const lower = msg.toLowerCase();
+      if (lower.includes("401") || lower.includes("403") || lower.includes("unauthorized") || lower.includes("invalid") || lower.includes("api key")) {
+        return { providerId, status: "credential_invalid", detail: msg, models: [] };
+      }
+      if (lower.includes("429") || lower.includes("quota") || lower.includes("resource_exhausted")) {
+        return { providerId, status: "quota_exhausted", detail: msg, models: [] };
+      }
+      if (lower.includes("econnrefused") || lower.includes("fetch failed") || lower.includes("enotfound") || lower.includes("timeout")) {
+        return { providerId, status: "endpoint_unavailable", detail: msg, models: [] };
+      }
+      return { providerId, status: "endpoint_unavailable", detail: msg, models: [] };
+    }
   }
 
   async listProviderSummaries(): Promise<ProviderSummary[]> {

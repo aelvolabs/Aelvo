@@ -59,9 +59,91 @@ export interface MemorySearchItem {
   readonly pinned?: boolean;
 }
 
+export interface ProviderSummaryItem {
+  readonly providerId: string;
+  readonly kind: "cloud" | "local" | "compatible";
+  readonly enabled: boolean;
+  readonly credentialConfigured: boolean;
+  readonly credentialSource: string;
+  readonly verificationTier: string;
+  readonly verificationNote: string;
+  readonly baseUrl?: string;
+}
+
+export interface DiscoveredModelItem {
+  readonly modelId: string;
+  readonly id?: string;
+  readonly displayName?: string;
+  readonly providerId?: string;
+  readonly contextWindowTokens?: number;
+  readonly capabilities?: {
+    readonly audioInput?: { support?: string };
+    readonly audioOutput?: { support?: string };
+    readonly vision?: { support?: string };
+    readonly toolCalling?: { support?: string };
+    readonly embeddings?: { support?: string };
+    readonly realtimeLive?: { support?: string };
+    readonly localInference?: { support?: string };
+  };
+}
+
+function normalizeDiscoveredModels(raw: unknown): DiscoveredModelItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: DiscoveredModelItem[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Record<string, unknown>;
+    const modelId =
+      typeof rec.modelId === "string"
+        ? rec.modelId
+        : typeof rec.id === "string"
+          ? rec.id
+          : "";
+    if (!modelId) continue;
+    out.push({ ...(rec as unknown as DiscoveredModelItem), modelId });
+  }
+  return out;
+}
+
+export interface RoleBindingItem {
+  readonly role: string;
+  readonly providerId: string;
+  readonly modelId?: string;
+}
+
+export interface ProviderTestResult {
+  readonly providerId: string;
+  readonly status: string;
+  readonly detail: string;
+  readonly models: readonly DiscoveredModelItem[];
+}
+
+export interface ApplicationReadiness {
+  readonly runtimeConnected: boolean;
+  readonly standardIntelligence: {
+    readonly ready: boolean;
+    readonly status: string;
+    readonly providerId: string;
+    readonly modelId: string | null;
+  };
+  readonly nativeWorker: {
+    readonly ready: boolean;
+    readonly state: string;
+    readonly binaryAvailable: boolean;
+  };
+  readonly voice: {
+    readonly ready: boolean;
+    readonly status: string;
+    readonly providerId: string;
+    readonly liveModelId: string | null;
+  };
+}
+
 interface RuntimeContextValue {
   readonly status: ConnectionStatus;
   readonly lastError: string | null;
+  readonly bridgeError: string | null;
+  readonly voiceError: string | null;
   readonly events: readonly UIEvent[];
   readonly turns: readonly ChatTurn[];
   readonly streamingText: string;
@@ -69,6 +151,12 @@ interface RuntimeContextValue {
   readonly activeSteps: readonly ActivityStep[];
   readonly pendingApprovals: readonly ApprovalItem[];
   readonly runtimeState: Record<string, unknown> | null;
+  readonly readiness: ApplicationReadiness | null;
+  readonly providersList: readonly ProviderSummaryItem[];
+  readonly providerRoles: Readonly<Record<string, RoleBindingItem>>;
+  readonly activeProviderId: string;
+  readonly discoveredModels: Readonly<Record<string, readonly DiscoveredModelItem[]>>;
+  readonly providerTestResults: Readonly<Record<string, ProviderTestResult>>;
   readonly voiceState: Record<string, unknown> | null;
   readonly voiceDevices: { inputs: readonly Record<string, unknown>[]; outputs: readonly Record<string, unknown>[] } | null;
   readonly productivityTasks: readonly PersonalTaskItem[];
@@ -81,6 +169,15 @@ interface RuntimeContextValue {
   sendCommand: (type: string, payload?: Record<string, unknown>) => boolean;
   refreshState: () => void;
   searchMemory: (query: string, limit?: number) => void;
+  configureProvider: (providerId: string, patch: Record<string, unknown>) => void;
+  setProviderCredential: (providerId: string, input: Record<string, unknown>) => void;
+  removeProviderCredential: (providerId: string) => void;
+  testProvider: (providerId: string) => void;
+  discoverModels: (providerId: string) => void;
+  setRoleBinding: (role: string, providerId: string, modelId?: string) => void;
+  ensureNativeWorker: () => void;
+  clearVoiceError: () => void;
+  clearBridgeError: () => void;
   emergencyStop: () => void;
   resumeEmergencyStop: () => void;
   reconnect: () => void;
@@ -107,6 +204,13 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const [productivityTasks, setProductivityTasks] = useState<PersonalTaskItem[]>([]);
   const [memoryResults, setMemoryResults] = useState<MemorySearchItem[]>([]);
   const [emergencyStopActive, setEmergencyStopActive] = useState(false);
+  const [bridgeError, setBridgeError] = useState<string | null>(null);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [providersList, setProvidersList] = useState<ProviderSummaryItem[]>([]);
+  const [providerRoles, setProviderRoles] = useState<Record<string, RoleBindingItem>>({});
+  const [activeProviderId, setActiveProviderId] = useState("google");
+  const [discoveredModels, setDiscoveredModels] = useState<Record<string, readonly DiscoveredModelItem[]>>({});
+  const [providerTestResults, setProviderTestResults] = useState<Record<string, ProviderTestResult>>({});
 
   const streamingRef = useRef("");
   const stepsRef = useRef<ActivityStep[]>([]);
@@ -114,6 +218,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (status === "connected") {
       sendCommand("state.get");
+      sendCommand("providers.list");
       sendCommand("voice.state");
       sendCommand("productivity.tasks");
     }
@@ -216,20 +321,32 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       }
       case "agent_error": {
         const msg = lastEvent.action || "An error occurred.";
-        streamingRef.current = "";
-        stepsRef.current = [];
-        setStreamingText("");
-        setActiveSteps([]);
-        setActiveRunId(null);
-        setTurns((prev) => [
-          ...prev.slice(-(MAX_TURNS - 1)),
-          {
-            id: `err-${Date.now()}`,
-            role: "error",
-            text: msg,
-            timestamp: Date.now(),
-          },
-        ]);
+        if (activeRunId) {
+          streamingRef.current = "";
+          stepsRef.current = [];
+          setStreamingText("");
+          setActiveSteps([]);
+          setActiveRunId(null);
+          setTurns((prev) => [
+            ...prev.slice(-(MAX_TURNS - 1)),
+            {
+              id: `err-${Date.now()}`,
+              role: "error",
+              text: msg,
+              timestamp: Date.now(),
+            },
+          ]);
+        } else {
+          setBridgeError(msg);
+          if (
+            msg.toLowerCase().includes("voice") ||
+            msg.toLowerCase().includes("live") ||
+            msg.toLowerCase().includes("native worker") ||
+            msg.toLowerCase().includes("microphone")
+          ) {
+            setVoiceError(msg);
+          }
+        }
         break;
       }
       case "run_cancelled": {
@@ -265,6 +382,54 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       }
       case "voice_state": {
         setVoiceState(data);
+        if (typeof data.lastError === "string" && data.lastError) {
+          setVoiceError(data.lastError);
+        }
+        break;
+      }
+      case "live.error": {
+        const err = data.error as { message?: string } | undefined;
+        if (err?.message) setVoiceError(err.message);
+        break;
+      }
+      case "providers_state": {
+        if (Array.isArray(data.providers)) {
+          setProvidersList(data.providers as ProviderSummaryItem[]);
+        }
+        if (data.roles && typeof data.roles === "object") {
+          setProviderRoles(data.roles as Record<string, RoleBindingItem>);
+        }
+        if (typeof data.activeProviderId === "string") {
+          setActiveProviderId(data.activeProviderId);
+        }
+        setBridgeError(null);
+        break;
+      }
+      case "providers_test": {
+        const pid = typeof data.providerId === "string" ? data.providerId : "";
+        if (pid) {
+          const models = normalizeDiscoveredModels(data.models);
+          setProviderTestResults((prev) => ({
+            ...prev,
+            [pid]: {
+              providerId: pid,
+              status: String(data.status ?? "unknown"),
+              detail: String(data.detail ?? ""),
+              models,
+            },
+          }));
+          if (models.length > 0) {
+            setDiscoveredModels((prev) => ({ ...prev, [pid]: models }));
+          }
+        }
+        break;
+      }
+      case "models_discovered": {
+        const pid = typeof data.providerId === "string" ? data.providerId : "";
+        if (pid && Array.isArray(data.models)) {
+          const models = normalizeDiscoveredModels(data.models);
+          setDiscoveredModels((prev) => ({ ...prev, [pid]: models }));
+        }
         break;
       }
       case "voice_devices": {
@@ -343,8 +508,65 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
 
   const refreshState = useCallback(() => {
     sendCommand("state.get");
+    sendCommand("providers.list");
     sendCommand("productivity.tasks");
   }, [sendCommand]);
+
+  const configureProvider = useCallback(
+    (providerId: string, patch: Record<string, unknown>) => {
+      setBridgeError(null);
+      sendCommand("providers.configure", { providerId, ...patch });
+    },
+    [sendCommand],
+  );
+
+  const setProviderCredential = useCallback(
+    (providerId: string, input: Record<string, unknown>) => {
+      setBridgeError(null);
+      sendCommand("providers.credential.set", { providerId, ...input });
+    },
+    [sendCommand],
+  );
+
+  const removeProviderCredential = useCallback(
+    (providerId: string) => {
+      setBridgeError(null);
+      sendCommand("providers.credential.delete", { providerId });
+    },
+    [sendCommand],
+  );
+
+  const testProvider = useCallback(
+    (providerId: string) => {
+      setBridgeError(null);
+      sendCommand("providers.test", { providerId });
+    },
+    [sendCommand],
+  );
+
+  const discoverModels = useCallback(
+    (providerId: string) => {
+      setBridgeError(null);
+      sendCommand("models.discover", { providerId });
+    },
+    [sendCommand],
+  );
+
+  const setRoleBinding = useCallback(
+    (role: string, providerId: string, modelId?: string) => {
+      setBridgeError(null);
+      sendCommand("roles.set", { role, providerId, ...(modelId ? { modelId } : {}) });
+    },
+    [sendCommand],
+  );
+
+  const ensureNativeWorker = useCallback(() => {
+    setVoiceError(null);
+    sendCommand("native.ensure");
+  }, [sendCommand]);
+
+  const clearVoiceError = useCallback(() => setVoiceError(null), []);
+  const clearBridgeError = useCallback(() => setBridgeError(null), []);
 
   const searchMemory = useCallback(
     (query: string, limit = 20) => {
@@ -365,10 +587,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     setEmergencyStopActive(false);
   }, [sendCommand]);
 
+  const readiness = (runtimeState?.readiness as ApplicationReadiness | undefined) ?? null;
+
   const value = useMemo<RuntimeContextValue>(
     () => ({
       status,
       lastError,
+      bridgeError,
+      voiceError,
       events,
       turns,
       streamingText,
@@ -376,6 +602,12 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       activeSteps,
       pendingApprovals,
       runtimeState,
+      readiness,
+      providersList,
+      providerRoles,
+      activeProviderId,
+      discoveredModels,
+      providerTestResults,
       voiceState,
       voiceDevices,
       productivityTasks,
@@ -388,6 +620,15 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       sendCommand,
       refreshState,
       searchMemory,
+      configureProvider,
+      setProviderCredential,
+      removeProviderCredential,
+      testProvider,
+      discoverModels,
+      setRoleBinding,
+      ensureNativeWorker,
+      clearVoiceError,
+      clearBridgeError,
       emergencyStop,
       resumeEmergencyStop,
       reconnect,
@@ -395,6 +636,8 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     [
       status,
       lastError,
+      bridgeError,
+      voiceError,
       events,
       turns,
       streamingText,
@@ -402,6 +645,12 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       activeSteps,
       pendingApprovals,
       runtimeState,
+      readiness,
+      providersList,
+      providerRoles,
+      activeProviderId,
+      discoveredModels,
+      providerTestResults,
       voiceState,
       voiceDevices,
       productivityTasks,
@@ -414,6 +663,15 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       sendCommand,
       refreshState,
       searchMemory,
+      configureProvider,
+      setProviderCredential,
+      removeProviderCredential,
+      testProvider,
+      discoverModels,
+      setRoleBinding,
+      ensureNativeWorker,
+      clearVoiceError,
+      clearBridgeError,
       emergencyStop,
       resumeEmergencyStop,
       reconnect,
