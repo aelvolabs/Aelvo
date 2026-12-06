@@ -375,6 +375,11 @@ export const ServerCommandSchema = z.discriminatedUnion("type", [
     modelId: z.string().max(200).optional(),
   }),
   z.object({ type: z.literal("native.ensure") }),
+  z.object({
+    type: z.literal("policies.set"),
+    allowNetwork: z.boolean().optional(),
+    allowAppLaunch: z.boolean().optional(),
+  }),
 ]);
 export type ServerCommand = z.infer<typeof ServerCommandSchema>;
 

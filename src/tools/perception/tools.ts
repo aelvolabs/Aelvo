@@ -11,6 +11,7 @@ export interface PerceptionToolsDeps {
   readonly browser: IsolatedBrowserRuntime;
   readonly isNativeAvailable?: () => boolean;
   readonly isBrowserAvailable?: () => boolean;
+  readonly isScreenAvailable?: () => boolean;
 }
 
 const RecordSchema = z.record(z.string(), z.unknown());
@@ -21,6 +22,13 @@ export function createPerceptionTools(deps: PerceptionToolsDeps): AnyTool[] {
       ? deps.isNativeAvailable()
       : process.platform === "win32" && deps.native.capabilities().nativeWorkerVerified;
     return ok ? { available: true } : { available: false, reason: "Native perception unavailable on this host" };
+  };
+
+  const screenAvail = (): ToolAvailabilityStatus => {
+    const native = nativeAvail();
+    if (!native.available) return native;
+    const enabled = deps.isScreenAvailable ? deps.isScreenAvailable() : false;
+    return enabled ? { available: true } : { available: false, reason: "Screen capture is disabled by policy" };
   };
 
   const browserAvail = (): ToolAvailabilityStatus => {
@@ -36,7 +44,7 @@ export function createPerceptionTools(deps: PerceptionToolsDeps): AnyTool[] {
     destructive: false,
     idempotent: true,
     platforms: ["win32"],
-    isAvailable: nativeAvail,
+    isAvailable: screenAvail,
     inputSchema: z.object({
       hwnd: z.number().int().positive(),
       includeScreenshot: z.boolean().optional(),
@@ -75,7 +83,7 @@ export function createPerceptionTools(deps: PerceptionToolsDeps): AnyTool[] {
     destructive: false,
     idempotent: true,
     platforms: ["win32"],
-    isAvailable: nativeAvail,
+    isAvailable: screenAvail,
     inputSchema: z.object({
       hwnd: z.number().int().positive().optional(),
       region: z
@@ -114,7 +122,7 @@ export function createPerceptionTools(deps: PerceptionToolsDeps): AnyTool[] {
     destructive: false,
     idempotent: true,
     platforms: ["win32"],
-    isAvailable: nativeAvail,
+    isAvailable: screenAvail,
     inputSchema: z.object({
       hwnd: z.number().int().positive(),
       objective: z.string().max(300).optional(),
@@ -182,7 +190,7 @@ export function createPerceptionTools(deps: PerceptionToolsDeps): AnyTool[] {
     destructive: false,
     idempotent: false,
     platforms: ["win32"],
-    isAvailable: nativeAvail,
+    isAvailable: screenAvail,
     inputSchema: z.object({
       observationId: z.string().min(1).max(120),
       hwnd: z.number().int().positive(),

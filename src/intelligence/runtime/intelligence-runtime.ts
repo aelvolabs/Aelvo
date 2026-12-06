@@ -140,8 +140,21 @@ export class IntelligenceRuntime {
     const model = binding.modelId;
     const credentialStatus = await this.credentialBridge.inspectStatus(providerId);
 
-    if (!credentialStatus.configured || model === undefined) {
-      return { gateway: new UnconfiguredGateway(), credentialStatus };
+    if (!credentialStatus.configured) {
+      return {
+        gateway: new UnconfiguredGateway(
+          `Provider '${providerId}' has no credential configured. Open Settings -> Intelligence to add a key or configure a local endpoint.`,
+        ),
+        credentialStatus,
+      };
+    }
+    if (model === undefined) {
+      return {
+        gateway: new UnconfiguredGateway(
+          `Provider '${providerId}' is authenticated, but no '${role}' model is selected. Open Settings -> Intelligence, click Discover models, and click 'Use primary' on a model.`,
+        ),
+        credentialStatus,
+      };
     }
 
     const gateway = new SdkProviderGateway({

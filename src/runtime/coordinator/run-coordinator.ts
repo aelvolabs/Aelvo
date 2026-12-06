@@ -253,30 +253,38 @@ export class RunCoordinator {
             budgets: objective.budgets,
           });
           if (synthesized.validation.valid) {
-            const agentResult = await this.deps.agent.executePlan(synthesized.plan, {
-              runId,
-              sessionId,
-              origin,
-              signal: controller.signal,
-            });
-            const lastEv = agentResult.evidence[agentResult.evidence.length - 1];
-            const summary =
-              lastEv?.observedCondition ??
-              `Completed ${agentResult.graphResult.completed.length} step(s) (graph v${agentResult.graphVersion})`;
-            if (agentResult.graphResult.status === "completed") {
-              memory.appendMessage(sessionId, "assistant", summary);
-              runs.setStatus(runId, "completed", summary);
-              this.emit(runId, { type: "run.completed", runId, output: summary });
-              return { runId, sessionId, status: "completed", output: summary };
+            try {
+              const agentResult = await this.deps.agent.executePlan(synthesized.plan, {
+                runId,
+                sessionId,
+                origin,
+                signal: controller.signal,
+              });
+              const lastEv = agentResult.evidence[agentResult.evidence.length - 1];
+              const summary =
+                lastEv?.observedCondition ??
+                `Completed ${agentResult.graphResult.completed.length} step(s) (graph v${agentResult.graphVersion})`;
+              if (agentResult.graphResult.status === "completed") {
+                memory.appendMessage(sessionId, "assistant", summary);
+                runs.setStatus(runId, "completed", summary);
+                this.emit(runId, { type: "run.completed", runId, output: summary });
+                return { runId, sessionId, status: "completed", output: summary };
+              }
+              const errMsg = `Agent plan ended with status ${agentResult.graphResult.status}`;
+              runs.setStatus(runId, "failed", errMsg);
+              this.emit(runId, {
+                type: "run.failed",
+                runId,
+                error: { code: "EXECUTION_FAILED", message: errMsg },
+              });
+              return { runId, sessionId, status: "failed", output: summary };
+            } catch (agentErr) {
+              // If any step in the structured plan requires interactive user approval,
+              // fall back to the interactive advance() loop which supports waiting & resumption.
+              if (!(agentErr instanceof AelvoError && agentErr.code === "APPROVAL_REQUIRED")) {
+                throw agentErr;
+              }
             }
-            const errMsg = `Agent plan ended with status ${agentResult.graphResult.status}`;
-            runs.setStatus(runId, "failed", errMsg);
-            this.emit(runId, {
-              type: "run.failed",
-              runId,
-              error: { code: "EXECUTION_FAILED", message: errMsg },
-            });
-            return { runId, sessionId, status: "failed", output: summary };
           }
         }
       }
@@ -315,31 +323,38 @@ export class RunCoordinator {
     if (waiting === undefined) {
       throw new AelvoError("APPROVAL_INVALID", "No blocked run is waiting for this approval");
     }
-    this.waiting.delete(approvalId);
     const state = this.pending.get(waiting.runId);
     if (state === undefined) {
-      this.deps.approvals.deny(approvalId, decidedBy);
+      this.waiting.delete(approvalId);
+      try {
+        this.deps.approvals.deny(approvalId, decidedBy);
+      } catch {
+        // Already expired or decided
+      }
       throw new AelvoError("APPROVAL_INVALID", "Run state is no longer available");
     }
-    if (approved) {
-      if (this.deps.policy?.isEmergencyStopActive() === true) {
-        this.deps.approvals.revoke(approvalId, "Emergency stop active");
-        throw new AelvoError("EMERGENCY_STOP", "Emergency stop is active; approved execution cannot resume");
-      }
-      this.deps.approvals.approve(approvalId, decidedBy);
-      state.approvalId = approvalId;
-      state.approvalActor = decidedBy;
-    } else {
-      this.deps.approvals.deny(approvalId, decidedBy);
-      const call = state.calls[state.cursor];
-      if (call !== undefined) state.deniedCallId = call.id;
-    }
-    this.deps.runs.setStatus(state.runId, "running");
-    this.emit(state.runId, { type: "approval.resolved", approvalId, approved });
     try {
+      if (approved) {
+        if (this.deps.policy?.isEmergencyStopActive() === true) {
+          this.deps.approvals.revoke(approvalId, "Emergency stop active");
+          throw new AelvoError("EMERGENCY_STOP", "Emergency stop is active; approved execution cannot resume");
+        }
+        this.deps.approvals.approve(approvalId, decidedBy);
+        state.approvalId = approvalId;
+        state.approvalActor = decidedBy;
+      } else {
+        this.deps.approvals.deny(approvalId, decidedBy);
+        const call = state.calls[state.cursor];
+        if (call !== undefined) state.deniedCallId = call.id;
+      }
+      this.waiting.delete(approvalId);
+      this.deps.runs.setStatus(state.runId, "running");
+      this.emit(state.runId, { type: "approval.resolved", approvalId, approved });
       return await this.advance(state.runId, this.deps.context.build(state.sessionId).system);
     } catch (error) {
-      return this.failRun(state.runId, error);
+      this.waiting.delete(approvalId);
+      this.failRun(state.runId, error);
+      throw error;
     }
   }
 
@@ -540,6 +555,7 @@ export class RunCoordinator {
         }
 
         state.toolExecutions.push(record);
+        this.recordToolContextForSession(state.sessionId, record);
         state.messages.push({
           role: "user",
           parts: [
@@ -559,6 +575,33 @@ export class RunCoordinator {
     }
 
     throw new AelvoError("EXECUTION_FAILED", `Run exceeded ${this.deps.maxSteps} model steps without completing`);
+  }
+
+  private recordToolContextForSession(sessionId: string, record: ToolExecutionRecord): void {
+    if (record.status !== "succeeded") return;
+    const argsJson = JSON.stringify(record.call.arguments ?? {}).slice(0, 140);
+    const summary = (record.outcome?.summary ?? "").trim();
+    const data = record.outcome?.data as Record<string, unknown> | undefined;
+    let detail = summary;
+    if (data && typeof data === "object") {
+      if (Array.isArray(data.entries)) {
+        const names = data.entries
+          .slice(0, 20)
+          .map((e) => (e && typeof e === "object" ? String((e as { path?: unknown; name?: unknown }).path ?? (e as { name?: unknown }).name ?? "") : ""))
+          .filter(Boolean);
+        if (names.length > 0) detail = `${summary} [entries: ${names.join(", ")}]`;
+      } else if (typeof data.path === "string") {
+        detail = `${summary} [path: ${data.path}]`;
+      } else if (typeof data.url === "string") {
+        detail = `${summary} [url: ${data.url}]`;
+      }
+    }
+    if (!detail) return;
+    this.deps.memory.appendMessage(
+      sessionId,
+      "system",
+      `[tool_context] ${record.call.name}(${argsJson}) => ${detail.slice(0, 420)}`,
+    );
   }
 
   private formatToolResponseForModel(record: ToolExecutionRecord): Record<string, unknown> {

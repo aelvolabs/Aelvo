@@ -355,6 +355,7 @@ export class VoiceSessionController {
                 }
               } else if (vad.kind === "speech_end" && this.state === "user_speaking") {
                 this.transition("processing");
+                this.armProcessingFallback(myGen);
               }
             },
             onAudioSent: () => {
@@ -587,7 +588,8 @@ export class VoiceSessionController {
         break;
       }
       case "turn_complete": {
-        if (this.state === "assistant_speaking" || this.state === "processing") {
+        this.clearProcessingFallback();
+        if (this.state === "assistant_speaking" || this.state === "processing" || this.state === "user_speaking") {
           this.transition("listening");
         }
         break;
@@ -616,7 +618,30 @@ export class VoiceSessionController {
     }
   }
 
+  private processingFallbackTimer: ReturnType<typeof setTimeout> | undefined;
+
+  private clearProcessingFallback(): void {
+    if (this.processingFallbackTimer) {
+      clearTimeout(this.processingFallbackTimer);
+      this.processingFallbackTimer = undefined;
+    }
+  }
+
+  private armProcessingFallback(myGen: number): void {
+    this.clearProcessingFallback();
+    this.processingFallbackTimer = setTimeout(() => {
+      this.processingFallbackTimer = undefined;
+      if (myGen === this.generation && this.state === "processing") {
+        this.transition("listening");
+      }
+    }, 12_000);
+    this.processingFallbackTimer.unref?.();
+  }
+
   private transition(next: VoiceSessionState): void {
+    if (next !== "processing") {
+      this.clearProcessingFallback();
+    }
     if (this.state === next) return;
     const allowed = VALID_TRANSITIONS[this.state];
     if (allowed && !allowed.has(next)) {

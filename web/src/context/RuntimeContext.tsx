@@ -176,6 +176,7 @@ interface RuntimeContextValue {
   discoverModels: (providerId: string) => void;
   setRoleBinding: (role: string, providerId: string, modelId?: string) => void;
   ensureNativeWorker: () => void;
+  setRuntimePolicies: (patch: { allowNetwork?: boolean; allowAppLaunch?: boolean }) => void;
   clearVoiceError: () => void;
   clearBridgeError: () => void;
   emergencyStop: () => void;
@@ -187,10 +188,11 @@ const RuntimeContext = createContext<RuntimeContextValue | null>(null);
 const MAX_TURNS = 200;
 
 export function RuntimeProvider({ children }: { children: ReactNode }) {
-  const { status, lastError, events, lastEvent, clearEvents, reconnect, sendMessage: wsSendMessage, sendCommand, resolveApproval: wsResolveApproval } =
+  const { status, lastError, events, lastEvent, clearEvents, reconnect, sendMessage: wsSendMessage, resetSession, sendCommand, resolveApproval: wsResolveApproval } =
     useWebSocket();
 
   const [turns, setTurns] = useState<ChatTurn[]>([]);
+  const completedRunIdsRef = useRef<Set<string>>(new Set());
   const [streamingText, setStreamingText] = useState("");
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [activeSteps, setActiveSteps] = useState<ActivityStep[]>([]);
@@ -277,46 +279,71 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         };
         if (item.id) {
           setPendingApprovals((prev) => (prev.some((a) => a.id === item.id) ? prev : [...prev, item]));
-          setTurns((prev) => [
-            ...prev.slice(-(MAX_TURNS - 1)),
-            {
-              id: `appr-${item.id}`,
-              role: "assistant",
-              text: `Approval needed before continuing: ${item.summary}`,
-              timestamp: Date.now(),
-              approval: item,
-            },
-          ]);
+          setTurns((prev) => {
+            if (prev.some((t) => t.id === `appr-${item.id}`)) return prev;
+            return [
+              ...prev.slice(-(MAX_TURNS - 1)),
+              {
+                id: `appr-${item.id}`,
+                role: "assistant",
+                text: `Approval needed before continuing: ${item.summary}`,
+                timestamp: Date.now(),
+                approval: item,
+              },
+            ];
+          });
         }
         break;
       }
       case "approval.resolved": {
         const id = typeof data.approvalId === "string" ? data.approvalId : "";
+        const approved = data.approved === true;
         if (id) {
           setPendingApprovals((prev) => prev.filter((a) => a.id !== id));
+          setTurns((prev) =>
+            prev.map((t) => {
+              if (t.approval?.id !== id) return t;
+              const { approval: _removed, ...rest } = t;
+              return { ...rest, text: `${approved ? "Approved" : "Denied"}: ${t.approval.summary}` };
+            }),
+          );
         }
         break;
       }
       case "agent_response": {
         const finalOut = (typeof data.output === "string" ? data.output : lastEvent.action) || streamingRef.current;
         const runId = typeof data.runId === "string" ? data.runId : undefined;
+        if (runId && completedRunIdsRef.current.has(runId)) {
+          break;
+        }
+        if (runId) {
+          completedRunIdsRef.current.add(runId);
+        }
         const steps = [...stepsRef.current];
         streamingRef.current = "";
         stepsRef.current = [];
         setStreamingText("");
         setActiveSteps([]);
         setActiveRunId(null);
-        setTurns((prev) => [
-          ...prev.slice(-(MAX_TURNS - 1)),
-          {
-            id: `asst-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            role: "assistant",
-            text: finalOut,
-            timestamp: Date.now(),
-            ...(runId ? { runId } : {}),
-            ...(steps.length > 0 ? { steps } : {}),
-          },
-        ]);
+        setPendingApprovals([]);
+        setTurns((prev) => {
+          const cleaned = prev.map((t) => {
+            if (!t.approval) return t;
+            const { approval: _removed, ...rest } = t;
+            return rest;
+          });
+          return [
+            ...cleaned.slice(-(MAX_TURNS - 1)),
+            {
+              id: `asst-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              role: "assistant",
+              text: finalOut,
+              timestamp: Date.now(),
+              ...(runId ? { runId } : {}),
+              ...(steps.length > 0 ? { steps } : {}),
+            },
+          ];
+        });
         break;
       }
       case "agent_error": {
@@ -327,15 +354,23 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           setStreamingText("");
           setActiveSteps([]);
           setActiveRunId(null);
-          setTurns((prev) => [
-            ...prev.slice(-(MAX_TURNS - 1)),
-            {
-              id: `err-${Date.now()}`,
-              role: "error",
-              text: msg,
-              timestamp: Date.now(),
-            },
-          ]);
+          setPendingApprovals([]);
+          setTurns((prev) => {
+            const cleaned = prev.map((t) => {
+              if (!t.approval) return t;
+              const { approval: _removed, ...rest } = t;
+              return rest;
+            });
+            return [
+              ...cleaned.slice(-(MAX_TURNS - 1)),
+              {
+                id: `err-${Date.now()}`,
+                role: "error",
+                text: msg,
+                timestamp: Date.now(),
+              },
+            ];
+          });
         } else {
           setBridgeError(msg);
           if (
@@ -355,6 +390,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         setStreamingText("");
         setActiveSteps([]);
         setActiveRunId(null);
+        setPendingApprovals([]);
+        setTurns((prev) =>
+          prev.map((t) => {
+            if (!t.approval) return t;
+            const { approval: _removed, ...rest } = t;
+            return rest;
+          }),
+        );
         break;
       }
       case "runtime_state": {
@@ -492,14 +535,23 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     setActiveRunId(null);
     streamingRef.current = "";
     stepsRef.current = [];
+    completedRunIdsRef.current.clear();
+    resetSession();
     clearEvents();
-  }, [clearEvents]);
+  }, [clearEvents, resetSession]);
 
   const resolveApproval = useCallback(
     (approvalId: string, approved: boolean) => {
       const ok = wsResolveApproval(approvalId, approved);
       if (ok) {
         setPendingApprovals((prev) => prev.filter((a) => a.id !== approvalId));
+        setTurns((prev) =>
+          prev.map((t) => {
+            if (t.approval?.id !== approvalId) return t;
+            const { approval: _removed, ...rest } = t;
+            return { ...rest, text: `${approved ? "Approved" : "Denied"}: ${t.approval.summary}` };
+          }),
+        );
       }
       return ok;
     },
@@ -565,6 +617,14 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     sendCommand("native.ensure");
   }, [sendCommand]);
 
+  const setRuntimePolicies = useCallback(
+    (patch: { allowNetwork?: boolean; allowAppLaunch?: boolean }) => {
+      setBridgeError(null);
+      sendCommand("policies.set", patch);
+    },
+    [sendCommand],
+  );
+
   const clearVoiceError = useCallback(() => setVoiceError(null), []);
   const clearBridgeError = useCallback(() => setBridgeError(null), []);
 
@@ -627,6 +687,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       discoverModels,
       setRoleBinding,
       ensureNativeWorker,
+      setRuntimePolicies,
       clearVoiceError,
       clearBridgeError,
       emergencyStop,
@@ -670,6 +731,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       discoverModels,
       setRoleBinding,
       ensureNativeWorker,
+      setRuntimePolicies,
       clearVoiceError,
       clearBridgeError,
       emergencyStop,

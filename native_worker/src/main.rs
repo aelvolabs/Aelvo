@@ -105,7 +105,7 @@ impl CapturePump {
         let dev_ch = capture.device_channels;
 
         let handle = thread::spawn(move || {
-            let mut local_vad = EnergyVad::new(2.2, 180.0, 2, 4);
+            let mut local_vad = EnergyVad::new(2.0, 55.0, 2, 15);
             let mut raw_buf = Vec::with_capacity(4096);
             let mut sequence: u32 = 0;
             let start_time = Instant::now();

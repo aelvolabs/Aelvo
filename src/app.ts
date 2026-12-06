@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { AelvoConfig } from "./config/index.js";
@@ -41,6 +41,7 @@ import { NativeOsService } from "./native/os-service.js";
 import { IsolatedBrowserRuntime, resolveInstalledBrowserBinary } from "./perception/browser-runtime.js";
 import { PerceptionEngine } from "./perception/engine.js";
 import { createOsTools } from "./tools/os/tools.js";
+import { createDateTimeTool } from "./tools/os/datetime.js";
 import { createPerceptionTools } from "./tools/perception/tools.js";
 import { ProductivityService } from "./productivity/service.js";
 import type { LocalProductivityAdapter } from "./productivity/providers.js";
@@ -196,13 +197,22 @@ export class AelvoApplication {
       ],
     };
 
+    const persistedPolicies = this.loadRuntimePolicies();
+    const desktopNetworkDefault =
+      process.env.AELVO_DESKTOP === "1" && process.env.AELVO_ALLOW_NETWORK_TOOLS === undefined
+        ? true
+        : this.config.tools.allowNetwork;
+    const effectiveAllowNetwork = persistedPolicies.allowNetwork ?? desktopNetworkDefault;
+    const effectiveAllowAppLaunch = persistedPolicies.allowAppLaunch ?? false;
+
     this.audit = new AuditLog(this.db);
     this.approvals = new ApprovalService(this.config.approvals.ttlSeconds);
     this.policy = new PolicyService({
       paths: this.paths,
       autonomy: this.config.security?.autonomy ?? "balanced",
       allowProcessExec: this.config.tools.allowProcessExec,
-      allowNetwork: this.config.tools.allowNetwork,
+      allowAppLaunch: effectiveAllowAppLaunch,
+      allowNetwork: effectiveAllowNetwork,
       ...(options.networkRules === undefined ? {} : { networkRules: options.networkRules }),
     });
     this.credentials = parts.credentials;
@@ -297,6 +307,7 @@ export class AelvoApplication {
       memory: this.memory,
       memoryEngine: this.memoryEngine,
       workspaceRoot: this.config.workspaceRoot,
+      getCapabilitySummary: () => this.buildCapabilitySummary(),
     });
     this.coordinator = new RunCoordinator({
       gateway: this._gateway,
@@ -420,13 +431,15 @@ export class AelvoApplication {
     })) {
       this.registry.register(tool);
     }
+    this.registry.register(createDateTimeTool());
     const browserBin = resolveInstalledBrowserBinary();
     for (const tool of createPerceptionTools({
       native: this.native,
       perception: this.perception,
       browser: this.browser,
       isNativeAvailable: () => process.platform === "win32" && Boolean(workerBin),
-      isBrowserAvailable: () => Boolean(browserBin),
+      isBrowserAvailable: () => Boolean(browserBin) && this.policy.isNetworkEnabled(),
+      isScreenAvailable: () => this.policy.isScreenCaptureEnabled(),
     })) {
       this.registry.register(tool);
     }
@@ -873,7 +886,11 @@ export class AelvoApplication {
         suggestions: this.proactive.suggest(this.objectives),
       },
       memory: this.memory.counts(),
-      approvals: this.approvals.list(),
+      approvals: this.approvals.listPending(),
+      policies: {
+        allowNetwork: this.policy.isNetworkEnabled(),
+        allowAppLaunch: this.policy.isAppLaunchEnabled(),
+      },
       mcp: this.mcp.status(),
       mcpServers: this.mcp.serverRegistry?.listServers() ?? [],
       sandbox: this.sandbox.status(),
@@ -928,6 +945,64 @@ export class AelvoApplication {
 
   runDueTasks(limit = 1): Promise<TaskRunOutcome[]> {
     return this.taskRunner.runDue(limit);
+  }
+
+  private runtimePoliciesPath(): string {
+    return join(this.config.dataDir, "runtime-policies.json");
+  }
+
+  private loadRuntimePolicies(): { allowNetwork?: boolean; allowAppLaunch?: boolean } {
+    try {
+      const p = this.runtimePoliciesPath();
+      if (!existsSync(p)) return {};
+      const parsed = JSON.parse(readFileSync(p, "utf8")) as Record<string, unknown>;
+      return {
+        ...(typeof parsed.allowNetwork === "boolean" ? { allowNetwork: parsed.allowNetwork } : {}),
+        ...(typeof parsed.allowAppLaunch === "boolean" ? { allowAppLaunch: parsed.allowAppLaunch } : {}),
+      };
+    } catch {
+      return {};
+    }
+  }
+
+  setRuntimePolicies(patch: { readonly allowNetwork?: boolean; readonly allowAppLaunch?: boolean }): {
+    allowNetwork: boolean;
+    allowAppLaunch: boolean;
+  } {
+    if (patch.allowNetwork !== undefined) {
+      this.policy.setNetworkEnabled(patch.allowNetwork, "user");
+    }
+    if (patch.allowAppLaunch !== undefined) {
+      this.policy.setAppLaunchEnabled(patch.allowAppLaunch, "user");
+    }
+    const next = {
+      allowNetwork: this.policy.isNetworkEnabled(),
+      allowAppLaunch: this.policy.isAppLaunchEnabled(),
+    };
+    try {
+      writeFileSync(this.runtimePoliciesPath(), `${JSON.stringify(next, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+    } catch {
+      // Non-fatal if dataDir is read-only in a test harness
+    }
+    return next;
+  }
+
+  buildCapabilitySummary(): string {
+    const netEnabled = this.policy.isNetworkEnabled();
+    const searchReady = this.searchProvider.isAvailable().available;
+    const browserBinReady = Boolean(resolveInstalledBrowserBinary());
+    const nativeReady = process.platform === "win32" && Boolean(resolveNativeWorkerBinary());
+    const appLaunchDirect = this.policy.isAppLaunchEnabled();
+    return [
+      `- System clock & timezone: available now via get_current_datetime.`,
+      `- Workspace filesystem: read/list/write inside ${this.config.workspaceRoot} is allowed; outside-workspace read/write (e.g. D:\\) requires user approval via ApprovalCard.`,
+      `- Native desktop observation (${nativeReady ? "available" : "unavailable"}): list_applications, list_running_applications, list_windows, get_active_application, get_system_resources.`,
+      `- Native app & window control (${nativeReady ? (appLaunchDirect ? "available without prompt" : "available with user approval") : "unavailable"}): open_application, focus_application, manage_window, arrange_windows.`,
+      `- Web search & URL fetch (${netEnabled && searchReady ? "available with user approval" : netEnabled ? "URL fetch available with approval; web_search requires Gemini Search Grounding" : "disabled by policy"}): web_search, fetch_url, read_webpage, inspect_url.`,
+      `- Isolated browser automation (${netEnabled && browserBinReady ? "available with user approval (isolated profile, never personal Chrome)" : "disabled or browser binary unavailable"}): navigate_browser, inspect_browser_page, interact_browser_element.`,
+      `- Process execution: ${this.policy.isProcessExecEnabled() ? "requires approval" : "disabled by policy"}; Screen capture: ${this.policy.isScreenCaptureEnabled() ? "requires approval" : "disabled by policy"}.`,
+      `- Never claim an operation succeeded without a verified tool result; if approval is required, let the approval prompt pause and wait for the user.`,
+    ].join("\n");
   }
 
   close(): void {

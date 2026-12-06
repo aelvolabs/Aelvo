@@ -201,6 +201,20 @@ export function IntelligenceConfigPanel() {
           className="rounded-xl border p-4 space-y-4"
           style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-subtle)" }}
         >
+          {activeCfg.credentialConfigured && !providerRoles.primary?.modelId && (
+            <div
+              role="status"
+              className="rounded-lg border px-3 py-2 text-xs"
+              style={{
+                backgroundColor: "rgba(245,158,11,0.08)",
+                borderColor: "rgba(245,158,11,0.35)",
+                color: "var(--warning)",
+              }}
+            >
+              <span className="capitalize">{activeCfg.providerId}</span> is authenticated, but no primary model is selected yet.
+              Click <strong>Discover models</strong> (if not listed) and choose <strong>Use primary</strong> on a model below to activate chat.
+            </div>
+          )}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="text-sm font-semibold capitalize">

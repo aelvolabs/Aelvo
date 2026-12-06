@@ -393,10 +393,11 @@ impl EnergyVad {
         min_speech_frames: u32,
         min_silence_frames: u32,
     ) -> Self {
+        let clamped_min = min_rms.max(20.0);
         Self {
-            noise_floor_rms: min_rms,
+            noise_floor_rms: (clamped_min * 0.4).max(15.0),
             threshold_multiplier: threshold_multiplier.max(1.2),
-            min_rms: min_rms.max(50.0),
+            min_rms: clamped_min,
             in_speech: false,
             speech_frames: 0,
             silence_frames: 0,

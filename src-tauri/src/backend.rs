@@ -553,8 +553,36 @@ fn read_runtime_info(data_dir: &str, expected_pid: u32) -> Option<(u32, String)>
 /// Single-instance guard: the first desktop process owns a loopback listener.
 /// A later process that can connect to it must not open a second runtime.
 pub struct InstanceLock {
-    _listener: TcpListener,
+    listener: TcpListener,
     path: PathBuf,
+}
+
+impl InstanceLock {
+    /// Listen on the owned loopback socket so a second launch can ask this
+    /// running instance to restore and focus its main window.
+    pub fn spawn_activate_listener<F>(&self, on_activate: F)
+    where
+        F: Fn() + Send + 'static,
+    {
+        let Ok(listener) = self.listener.try_clone() else {
+            return;
+        };
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                let mut buf = [0u8; 16];
+                if let Ok(n) = stream.read(&mut buf) {
+                    if std::str::from_utf8(&buf[..n])
+                        .map(|s| s.contains("show"))
+                        .unwrap_or(false)
+                    {
+                        on_activate();
+                    }
+                }
+            }
+        });
+    }
 }
 
 impl Drop for InstanceLock {
@@ -569,7 +597,11 @@ pub fn acquire_instance_lock(data_dir: &Path) -> Result<InstanceLock, String> {
     if let Ok(existing) = fs::read_to_string(&path) {
         if let Ok(port) = existing.trim().parse::<u16>() {
             if let Ok(addr) = format!("127.0.0.1:{port}").parse() {
-                if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+                if let Ok(mut stream) =
+                    TcpStream::connect_timeout(&addr, Duration::from_millis(300))
+                {
+                    let _ = stream.write_all(b"show\n");
+                    let _ = stream.flush();
                     return Err("AELVO is already running".to_string());
                 }
             }
@@ -581,10 +613,7 @@ pub fn acquire_instance_lock(data_dir: &Path) -> Result<InstanceLock, String> {
         .map_err(|error| error.to_string())?
         .port();
     fs::write(&path, port.to_string()).map_err(|error| error.to_string())?;
-    Ok(InstanceLock {
-        _listener: listener,
-        path,
-    })
+    Ok(InstanceLock { listener, path })
 }
 
 /// Copy the runtime log tail for diagnostics without exposing it wholesale.

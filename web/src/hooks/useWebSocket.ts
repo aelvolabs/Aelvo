@@ -11,6 +11,7 @@ interface UseWebSocketReturn {
   clearEvents: () => void;
   reconnect: () => void;
   sendMessage: (message: string) => boolean;
+  resetSession: () => void;
   sendCommand: (type: string, payload?: Record<string, unknown>) => boolean;
   resolveApproval: (approvalId: string, approved: boolean) => boolean;
 }
@@ -110,13 +111,8 @@ export function toUiEvent(message: unknown): UIEvent | null {
   }
 
   if (envelope.type === "run.state") {
-    const status = text(envelope.status);
-    if (status === "completed") {
-      return uiEvent("agent_response", text(envelope.output) || "(no output)", envelope);
-    }
-    if (status === "failed") {
-      return uiEvent("agent_error", "Run failed", envelope);
-    }
+    // run.completed and run.failed already emit the authoritative UI events;
+    // avoid emitting a second duplicate agent_response for the same run.
     return null;
   }
 
@@ -175,6 +171,7 @@ export function useWebSocket(override?: { url: string; token: string } | null): 
   const [lastEvent, setLastEvent] = useState<UIEvent | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sessionIdRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
 
   const scheduleReconnect = useCallback(() => {
@@ -229,6 +226,16 @@ export function useWebSocket(override?: { url: string; token: string } | null): 
             setStatus("connected");
             setLastError(null);
             return;
+          }
+          if (message.type === "run.accepted" && typeof message.sessionId === "string" && message.sessionId) {
+            sessionIdRef.current = message.sessionId;
+            return;
+          }
+          if (message.type === "event") {
+            const ev = record(message.event);
+            if (ev && typeof ev.sessionId === "string" && ev.sessionId) {
+              sessionIdRef.current = ev.sessionId;
+            }
           }
           if (message.type === "error") {
             const error = record(message.error);
@@ -286,12 +293,22 @@ export function useWebSocket(override?: { url: string; token: string } | null): 
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN || status !== "connected") return false;
     try {
-      ws.send(JSON.stringify({ type: "run.start", input: message }));
+      ws.send(
+        JSON.stringify({
+          type: "run.start",
+          input: message,
+          ...(sessionIdRef.current ? { sessionId: sessionIdRef.current } : {}),
+        }),
+      );
       return true;
     } catch {
       return false;
     }
   }, [status]);
+
+  const resetSession = useCallback(() => {
+    sessionIdRef.current = null;
+  }, []);
 
   const sendCommand = useCallback((type: string, payload?: Record<string, unknown>): boolean => {
     const ws = wsRef.current;
@@ -342,5 +359,5 @@ export function useWebSocket(override?: { url: string; token: string } | null): 
     };
   }, [connect]);
 
-  return { status, lastError, events, lastEvent, clearEvents, reconnect, sendMessage, sendCommand, resolveApproval };
+  return { status, lastError, events, lastEvent, clearEvents, reconnect, sendMessage, resetSession, sendCommand, resolveApproval };
 }

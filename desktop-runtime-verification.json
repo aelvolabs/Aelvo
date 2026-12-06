@@ -1,26 +1,26 @@
 {
   "manifest": {
-    "assembledAt": "2026-12-06T13:43:56.599Z",
+    "assembledAt": "2026-12-06T16:04:25.066Z",
     "aelvoVersion": "3.0.0",
     "sdkVersion": "0.1.0",
     "nodeVersion": "v26.13.0",
     "platform": "win32",
     "arch": "x64",
     "sha256": {
-      "dist/cli/entry.js": "2260f3dbd891fb6829008cdd2d6231c70ecb748d99f6ee8850acfaa6deec84e2",
-      "web/dist/index.html": "9ca7753da89552b6b65fc6d8cfa4899b1cd9c1a1fb929809abb4918e182b9a5c",
+      "dist/cli/entry.js": "fffdfaeb1624aa3b193ee1e7b78c6f58ad4ca8c65b77b9cbc5b2d5293aa9abe4",
+      "web/dist/index.html": "ce3ebe2fef6aa4dfc251ce95338dde54a7dd441f6c03570b852689e244534a46",
       "node/node.exe": "14319838b3f355e0398c13569a90270bce4fc68f25189f58c59b03dadae0e6d5"
     }
   },
   "verification": {
     "node": "v26.13.0",
-    "port": 51099,
-    "url": "ws://127.0.0.1:51099",
+    "port": 50970,
+    "url": "ws://127.0.0.1:50970",
     "health": {
       "ok": true,
       "service": "aelvo-bridge",
       "protocol": 1,
-      "pid": 17360
+      "pid": 14528
     },
     "gracefulShutdown": true,
     "versionCommand": true

@@ -28,7 +28,17 @@ pub fn run() {
             // Single instance before any runtime starts, so two shells can never
             // open and mutate the same SQLite state.
             let instance = match acquire_instance_lock(std::path::Path::new(&paths.data_dir)) {
-                Ok(lock) => lock,
+                Ok(lock) => {
+                    let handle = app.handle().clone();
+                    lock.spawn_activate_listener(move || {
+                        if let Some(window) = handle.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.unminimize();
+                            let _ = window.set_focus();
+                        }
+                    });
+                    lock
+                }
                 Err(message) => {
                     eprintln!("{message}");
                     app.handle().exit(0);

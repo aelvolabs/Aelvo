@@ -59,6 +59,7 @@ export interface PolicyOptions {
   paths: PathPolicy;
   allowProcessExec: boolean;
   allowScreenCapture?: boolean;
+  allowAppLaunch?: boolean;
   allowNetwork: boolean;
   networkRules?: NetworkPolicyRules;
   autonomy?: AutonomyLevel;
@@ -146,11 +147,17 @@ export class PolicyService {
   private readonly changeListeners = new Set<(epoch: number) => void>();
   private emergencyStopActive = false;
   private autonomyLevel: AutonomyLevel;
+  private allowNetwork: boolean;
+  private allowAppLaunch: boolean;
+  private allowScreenCapture: boolean;
   private epoch = 1;
 
   constructor(options: PolicyOptions) {
     this.options = options;
     this.autonomyLevel = options.autonomy ?? "balanced";
+    this.allowNetwork = options.allowNetwork;
+    this.allowAppLaunch = options.allowAppLaunch ?? false;
+    this.allowScreenCapture = options.allowScreenCapture ?? false;
     this.availableCapabilities = new Set(options.availableCapabilities ?? DEFAULT_AVAILABLE_CAPABILITIES);
   }
 
@@ -259,7 +266,31 @@ export class PolicyService {
   }
 
   isNetworkEnabled(): boolean {
-    return this.options.allowNetwork;
+    return this.allowNetwork;
+  }
+
+  isAppLaunchEnabled(): boolean {
+    return this.allowAppLaunch;
+  }
+
+  isScreenCaptureEnabled(): boolean {
+    return this.allowScreenCapture;
+  }
+
+  setNetworkEnabled(enabled: boolean, actor: "user" | "cli" | "bridge" | "system" | "model" = "user"): void {
+    if (!isAuthorizedActor(actor)) {
+      throw new AelvoError("TOOL_DENIED", "The model cannot modify network policy");
+    }
+    this.allowNetwork = enabled;
+    this.bumpEpoch();
+  }
+
+  setAppLaunchEnabled(enabled: boolean, actor: "user" | "cli" | "bridge" | "system" | "model" = "user"): void {
+    if (!isAuthorizedActor(actor)) {
+      throw new AelvoError("TOOL_DENIED", "The model cannot modify app launch policy");
+    }
+    this.allowAppLaunch = enabled;
+    this.bumpEpoch();
   }
 
   getNetworkRules(): NetworkPolicyRules {
@@ -434,11 +465,11 @@ export class PolicyService {
       return { ...base, verdict: "deny", reason: "Process execution is disabled by configuration" };
     }
 
-    if (request.capability === "network" && !this.options.allowNetwork) {
+    if (request.capability === "network" && !this.allowNetwork) {
       return { ...base, verdict: "deny", reason: "Network tools are disabled by configuration" };
     }
 
-    if (request.capability === "screen" && !this.options.allowScreenCapture) {
+    if (request.capability === "screen" && !this.allowScreenCapture) {
       return { ...base, verdict: "deny", reason: "Screen capture is disabled by configuration" };
     }
 
@@ -534,7 +565,39 @@ export class PolicyService {
         }
         return { ...base, verdict: "approval", reason: "Integration call requires explicit approval" };
 
+      case "process.inspect":
+        return { ...base, verdict: "allow", reason: "Read-only system and window inspection is permitted" };
+
+      case "notification":
+        return { ...base, verdict: "allow", reason: "Desktop notification is permitted" };
+
+      case "clipboard":
+        if (request.destructive) {
+          if (activeGrant !== undefined) {
+            return { ...base, scope: `grant:${activeGrant.id}`, verdict: "allow", reason: activeGrant.reason };
+          }
+          return { ...base, verdict: "approval", reason: "Writing to the clipboard requires approval" };
+        }
+        if (activeGrant !== undefined || this.autonomyLevel === "high") {
+          return { ...base, verdict: "allow", reason: "Clipboard read is authorized" };
+        }
+        return { ...base, verdict: "approval", reason: "Reading the clipboard requires approval" };
+
+      case "screen":
+        if (activeGrant !== undefined) {
+          return { ...base, scope: `grant:${activeGrant.id}`, verdict: "allow", reason: activeGrant.reason };
+        }
+        return { ...base, verdict: "approval", reason: "Screen capture requires explicit approval" };
+
       case "app.control":
+        if (!request.destructive && activeGrant !== undefined) {
+          return { ...base, scope: `grant:${activeGrant.id}`, verdict: "allow", reason: activeGrant.reason };
+        }
+        if (!request.destructive && this.allowAppLaunch && this.autonomyLevel !== "restricted") {
+          return { ...base, verdict: "allow", reason: "Application launching is authorized by policy" };
+        }
+        return { ...base, verdict: "approval", reason: "Application or window control requires explicit approval" };
+
       case "destructive":
       case "data.sensitive":
         return { ...base, verdict: "approval", reason: "Privileged operation requires explicit approval" };

@@ -73,6 +73,9 @@ export default function VoicePage() {
   const nativeBinaryAvailable = readiness?.nativeWorker.binaryAvailable ?? false;
   const credOk = liveProviderSummary?.credentialConfigured ?? false;
 
+  const liveInputTranscript = typeof voiceState?.inputTranscript === "string" ? voiceState.inputTranscript.trim() : "";
+  const liveOutputTranscript = typeof voiceState?.outputTranscript === "string" ? voiceState.outputTranscript.trim() : "";
+
   const active =
     rawState === "connecting" ||
     rawState === "listening" ||
@@ -350,17 +353,31 @@ export default function VoicePage() {
               className="rounded-xl border p-3.5 max-h-48 overflow-y-auto space-y-2 text-xs"
               style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-subtle)" }}
             >
-              {spokenTurns.length === 0 ? (
+              {spokenTurns.length === 0 && !liveInputTranscript && !liveOutputTranscript ? (
                 <p style={{ color: "var(--text-muted)" }}>No spoken transcript yet.</p>
               ) : (
-                spokenTurns.slice(-8).map((t) => (
-                  <div key={t.id}>
-                    <span className="font-semibold mr-2" style={{ color: t.role === "user" ? "var(--accent)" : "var(--text-primary)" }}>
-                      {t.role === "user" ? "You:" : "AELVO:"}
-                    </span>
-                    <span style={{ color: "var(--text-secondary)" }}>{t.text}</span>
-                  </div>
-                ))
+                <>
+                  {spokenTurns.slice(-8).map((t) => (
+                    <div key={t.id}>
+                      <span className="font-semibold mr-2" style={{ color: t.role === "user" ? "var(--accent)" : "var(--text-primary)" }}>
+                        {t.role === "user" ? "You:" : "AELVO:"}
+                      </span>
+                      <span style={{ color: "var(--text-secondary)" }}>{t.text}</span>
+                    </div>
+                  ))}
+                  {liveInputTranscript && (
+                    <div>
+                      <span className="font-semibold mr-2" style={{ color: "var(--accent)" }}>You (live):</span>
+                      <span style={{ color: "var(--text-secondary)" }}>{liveInputTranscript}</span>
+                    </div>
+                  )}
+                  {liveOutputTranscript && (
+                    <div>
+                      <span className="font-semibold mr-2" style={{ color: "var(--text-primary)" }}>AELVO (live):</span>
+                      <span style={{ color: "var(--text-secondary)" }}>{liveOutputTranscript}</span>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}

@@ -10,8 +10,11 @@ type Group = "general" | "intelligence" | "voice" | "privacy" | "about";
 export default function SettingsPage() {
   const { theme, setTheme } = useTheme();
   const { config, updateConfig } = useSettings();
-  const { runtimeState, voiceState, sendCommand, emergencyStopActive, emergencyStop, resumeEmergencyStop } =
+  const { runtimeState, voiceState, sendCommand, status, emergencyStopActive, emergencyStop, resumeEmergencyStop, setRuntimePolicies } =
     useRuntime();
+  const policyFlags = runtimeState?.policies as { allowNetwork?: boolean; allowAppLaunch?: boolean } | undefined;
+  const allowNetwork = Boolean(policyFlags?.allowNetwork);
+  const allowAppLaunch = Boolean(policyFlags?.allowAppLaunch);
   const desktop = useOptionalDesktop();
   const [group, setGroup] = useState<Group>("general");
   const [wsUrl, setWsUrl] = useState(config.url);
@@ -180,6 +183,48 @@ export default function SettingsPage() {
                   Revoke
                 </button>
               </div>
+            </div>
+
+            <div className="pt-3 border-t flex items-center justify-between" style={{ borderColor: "var(--border-subtle)" }}>
+              <div>
+                <div className="text-sm font-medium">Web Search &amp; Isolated Browser</div>
+                <div style={{ color: "var(--text-muted)" }}>
+                  Allow web search, URL retrieval, and isolated browser automation (still governed by URL/SSRF rules and approvals).
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={status !== "connected"}
+                onClick={() => setRuntimePolicies({ allowNetwork: !allowNetwork })}
+                className="px-3 py-1.5 rounded-lg border font-medium hover:bg-[var(--bg-hover)]"
+                style={{
+                  borderColor: allowNetwork ? "var(--success)" : "var(--border-subtle)",
+                  color: allowNetwork ? "var(--success)" : "var(--text-secondary)",
+                }}
+              >
+                {allowNetwork ? "Enabled" : "Disabled"}
+              </button>
+            </div>
+
+            <div className="pt-3 border-t flex items-center justify-between" style={{ borderColor: "var(--border-subtle)" }}>
+              <div>
+                <div className="text-sm font-medium">Direct Application Launching</div>
+                <div style={{ color: "var(--text-muted)" }}>
+                  Allow launching discovered desktop applications (e.g. Calculator, Chrome) without per-launch approval prompts.
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={status !== "connected"}
+                onClick={() => setRuntimePolicies({ allowAppLaunch: !allowAppLaunch })}
+                className="px-3 py-1.5 rounded-lg border font-medium hover:bg-[var(--bg-hover)]"
+                style={{
+                  borderColor: allowAppLaunch ? "var(--success)" : "var(--border-subtle)",
+                  color: allowAppLaunch ? "var(--success)" : "var(--text-secondary)",
+                }}
+              >
+                {allowAppLaunch ? "Allowed" : "Ask each time"}
+              </button>
             </div>
           </div>
         )}

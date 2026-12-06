@@ -17,6 +17,8 @@ export class UnconfiguredGateway implements ProviderGateway {
   readonly name = "unconfigured";
   readonly model = "";
 
+  constructor(private readonly reason?: string) {}
+
   capabilities(): ProviderCapabilities {
     return {
       streaming: false,
@@ -34,7 +36,8 @@ export class UnconfiguredGateway implements ProviderGateway {
   private unavailable(): AelvoError {
     return new AelvoError(
       "PROVIDER_NOT_CONFIGURED",
-      "No model provider is configured. Set AELVO_MODEL and GEMINI_API_KEY (or GOOGLE_API_KEY).",
+      this.reason ??
+        "No model provider is configured. Open Settings -> Intelligence to add a provider key or local endpoint (or set AELVO_MODEL and GEMINI_API_KEY).",
     );
   }
 

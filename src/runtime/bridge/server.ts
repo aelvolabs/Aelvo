@@ -64,6 +64,7 @@ export interface BridgeRuntime {
   modelsDiscover?(providerId: string): Promise<Record<string, unknown>>;
   rolesSet?(role: string, providerId: string, modelId?: string): Promise<Record<string, unknown>>;
   nativeEnsure?(): Promise<Record<string, unknown>>;
+  policiesSet?(patch: { allowNetwork?: boolean; allowAppLaunch?: boolean }): Record<string, unknown>;
 }
 
 export interface BridgeOptions {
@@ -604,6 +605,18 @@ export async function startBridge(options: BridgeOptions): Promise<BridgeHandle>
               }
               const payload = await options.runtime.nativeEnsure();
               send(ws, { type: "native.state", ...payload } as ServerResponse);
+              send(ws, { type: "state", runtime: options.runtime.state() });
+              break;
+            }
+            case "policies.set": {
+              if (!requireScope(state, "admin", "bridge.policies.set") || !options.runtime.policiesSet) {
+                sendError(ws, new AelvoError("SERVER_UNAUTHORIZED", "Client lacks admin permission to update policies"));
+                return;
+              }
+              options.runtime.policiesSet({
+                ...(command.data.allowNetwork === undefined ? {} : { allowNetwork: command.data.allowNetwork }),
+                ...(command.data.allowAppLaunch === undefined ? {} : { allowAppLaunch: command.data.allowAppLaunch }),
+              });
               send(ws, { type: "state", runtime: options.runtime.state() });
               break;
             }

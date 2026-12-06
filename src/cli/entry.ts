@@ -479,6 +479,7 @@ async function commandServe(app: AelvoApplication, options: { desktop?: boolean 
           capabilities: app.native.capabilities(),
         };
       },
+      policiesSet: (patch) => app.setRuntimePolicies(patch),
     },
     audit: app.audit,
     logger: app.logger,

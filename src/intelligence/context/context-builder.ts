@@ -1,5 +1,6 @@
 import type { MemoryEngine } from "../../memory/memory-engine.js";
 import type { MemoryService } from "../../memory/service.js";
+import { formatSystemDateTime } from "../../tools/os/datetime.js";
 import type { ProviderMessage } from "../providers/types.js";
 import {
   AdaptiveContextEngine,
@@ -14,6 +15,7 @@ export interface ContextBuilderOptions {
   languageHint?: string;
   maxContextChars?: number;
   maxMemoryItems?: number;
+  getCapabilitySummary?: () => string;
 }
 
 export interface ContextBuildRequestOptions {
@@ -93,9 +95,12 @@ export class ContextBuilder {
         ];
     const hybridById = new Map(hybridResults.map((r) => [r.record.item.id, r]));
 
-    const history = memory
-      .recentMessages(sessionId, 200)
-      .filter((message) => message.role === "user" || message.role === "assistant");
+    const allRecent = memory.recentMessages(sessionId, 200);
+    const toolContextNotes = allRecent
+      .filter((message) => message.role === "system" && message.content.startsWith("[tool_context]"))
+      .slice(-8)
+      .map((message) => message.content.replace(/^\[tool_context\]\s*/, ""));
+    const history = allRecent.filter((message) => message.role === "user" || message.role === "assistant");
     const selected: Array<{ role: string; content: string; at: string }> = [];
     let usedChars = 0;
     let droppedMessages = 0;
@@ -122,6 +127,8 @@ export class ContextBuilder {
       memory.setSessionSummary(sessionId, summary);
     }
 
+    const dt = formatSystemDateTime();
+    const capabilitySummary = this.options.getCapabilitySummary?.();
     const candidates: ContextUnit[] = [
       createContextUnit({
         id: "sys_base",
@@ -129,9 +136,10 @@ export class ContextBuilder {
         source: "base_system",
         content: [
           BASE_SYSTEM,
-          `Current date: ${new Date().toISOString().slice(0, 10)}.`,
+          `Current local time: ${dt.dayOfWeek}, ${dt.localDate} ${dt.localTime12h} (${dt.timeZone}, UTC${dt.utcOffset}). UTC: ${dt.utcIso}.`,
           `Workspace: ${this.options.workspaceRoot}.`,
           this.options.languageHint === undefined ? "" : `Preferred language: ${this.options.languageHint}.`,
+          capabilitySummary ? `Effective runtime capabilities:\n${capabilitySummary}` : "",
         ]
           .filter(Boolean)
           .join("\n\n"),
@@ -142,6 +150,22 @@ export class ContextBuilder {
         privacy: "public",
       }),
     ];
+
+    if (toolContextNotes.length > 0) {
+      candidates.push(
+        createContextUnit({
+          id: `tool_ctx_${sessionId}`,
+          category: "history",
+          source: "verified_tool_observations",
+          content: `Verified recent tool observations in this session (use exact paths/URLs from here):\n${toolContextNotes.join("\n")}`,
+          provenance: "verified_fact",
+          relevance: 0.95,
+          importance: 0.9,
+          required: false,
+          privacy: "public",
+        }),
+      );
+    }
 
     if (summary !== null) {
       candidates.push(
@@ -209,12 +233,14 @@ export class ContextBuilder {
     });
 
     const summaryUnit = assembled.selectedUnits.find((u) => u.id === `summary_${sessionId}`);
+    const toolCtxUnit = assembled.selectedUnits.find((u) => u.id === `tool_ctx_${sessionId}`);
     const memoryTextLines = assembled.selectedUnits.filter((u) => u.category === "memory").map((u) => u.content);
     const sysBase = assembled.selectedUnits.find((u) => u.id === "sys_base")?.content ?? BASE_SYSTEM;
 
     const systemParts = [
       sysBase,
       summaryUnit ? summaryUnit.content : "",
+      toolCtxUnit ? toolCtxUnit.content : "",
       memoryTextLines.length === 0 ? "" : `Personal memory:\n${memoryTextLines.join("\n")}`,
     ].filter((part) => part.length > 0);
 
